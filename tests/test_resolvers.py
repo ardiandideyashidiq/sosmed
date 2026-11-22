@@ -1,0 +1,306 @@
+"""Resolver behaviour tests using captured-shape protocol fakes."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from conftest import FakeClient, FakeResponse, json_script, make_ctx, sjs_block
+
+from sosmed.media.errors import AuthRequired
+from sosmed.media.resolvers.facebook import FacebookResolver
+from sosmed.media.resolvers.facebook_marketplace import FacebookMarketplaceResolver
+from sosmed.media.resolvers.instagram import InstagramResolver
+from sosmed.media.resolvers.reddit import RedditResolver
+from sosmed.media.resolvers.tiktok import TikTokResolver
+from sosmed.media.resolvers.x import XResolver
+from sosmed.media.resolvers.youtube import YouTubeResolver
+
+
+def test_facebook_anonymous_relay_picks_url_matching_video_id(settings, provider) -> None:
+    def relay(video_id: str, url: str) -> dict:
+        return {
+            "video": {"creation_story": {"short_form_video_context": {"playback_video": {
+                "id": video_id, "browser_native_hd_url": url,
+            }}}}
+        }
+
+    html = sjs_block(relay("123", "https://cdn/target.mp4")) + sjs_block(relay("999", "https://cdn/decoy.mp4"))
+    client = FakeClient(get={"facebook.com/reel/123": FakeResponse(
+        text=html, url="https://www.facebook.com/reel/123/"
+    )})
+    ctx = make_ctx(settings, provider, "facebook", "https://www.facebook.com/reel/123/", client)
+
+    result = asyncio.run(FacebookResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "relay-data"
+    assert result.urls == ["https://cdn/target.mp4"]
+    assert client.downloads == ["https://cdn/target.mp4"]
+
+
+def test_facebook_marketplace_extracts_photos_title_and_description(settings, provider) -> None:
+    payload = {
+        "viewer": {
+            "marketplace_product_details_page": {
+                "target": {
+                    "id": "1755920652176025",
+                    "listing_photos": [
+                        {"image": {"uri": "https://cdn/one.jpg"}},
+                        {"image": {"uri": "https://cdn/two.jpg"}},
+                    ],
+                },
+                "marketplace_listing_renderable_target": {
+                    "marketplace_listing_title": "Infinik hot 50"
+                },
+                "redacted_description": {"text": "Normal\nGaransi\nLokasi cebongan"},
+            }
+        }
+    }
+    client = FakeClient(get={"facebook.com/marketplace/item/": FakeResponse(
+        text=sjs_block(payload), url="https://www.facebook.com/marketplace/item/1755920652176025/"
+    )})
+    ctx = make_ctx(
+        settings, provider, "facebook",
+        "https://www.facebook.com/marketplace/item/1755920652176025/",
+        client,
+    )
+
+    result = asyncio.run(FacebookMarketplaceResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "marketplace-relay"
+    assert result.urls == ["https://cdn/one.jpg", "https://cdn/two.jpg"]
+    assert result.caption is not None
+    assert "Infinik hot 50" in result.caption
+    assert "Garansi" in result.caption
+
+
+def test_facebook_logged_in_delivery_fragment_is_supported(settings, provider) -> None:
+    obj = {"video": {"creation_story": {"attachments": [{"media": {
+        "videoDeliveryResponseFragment": {"videoDeliveryResponse": {
+            "id": "123",
+            "progressive_urls": [{"progressive_url": "https://cdn/logged-in.mp4"}],
+        }}
+    }}]}}}
+    client = FakeClient(get={"facebook.com/reel/123": FakeResponse(
+        text=sjs_block(obj), url="https://www.facebook.com/reel/123/"
+    )})
+    ctx = make_ctx(settings, provider, "facebook", "https://www.facebook.com/reel/123/", client)
+
+    result = asyncio.run(FacebookResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.urls == ["https://cdn/logged-in.mp4"]
+
+
+def test_facebook_logged_in_delivery_fragment_extracts_correlated_caption(settings, provider) -> None:
+    feed = [
+        {
+            "message": {"text": "Other reel"},
+            "video": {"id": "999"},
+        },
+        {
+            "message": {"text": "Cat reel caption"},
+            "attachments": [{"media": {
+                "videoDeliveryResponseFragment": {"videoDeliveryResponse": {
+                    "id": "123",
+                    "progressive_urls": [{"progressive_url": "https://cdn/logged-in.mp4"}],
+                }}
+            }}],
+        },
+    ]
+    client = FakeClient(get={"facebook.com/reel/123": FakeResponse(
+        text=sjs_block(feed), url="https://www.facebook.com/reel/123/"
+    )})
+    ctx = make_ctx(settings, provider, "facebook", "https://www.facebook.com/reel/123/", client)
+
+    result = asyncio.run(FacebookResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.caption == "Cat reel caption"
+
+
+def test_instagram_video_versions_are_used(settings, provider) -> None:
+    data = {"__bbox": {"result": {"data": {"xig_polaris_media": {
+        "if_not_gated_logged_out": {
+            "video_versions": [
+                {"url": "https://ig/small.mp4", "width": 540, "height": 960},
+                {"url": "https://ig/large.mp4", "width": 1080, "height": 1920},
+            ],
+            "caption": {"text": "IG caption"},
+        }
+    }}}}}
+    client = FakeClient(get={"instagram.com/reel/": FakeResponse(
+        text=json_script(data), url="https://www.instagram.com/reel/abc/"
+    )})
+    ctx = make_ctx(settings, provider, "instagram", "https://www.instagram.com/reel/abc/", client)
+
+    result = asyncio.run(InstagramResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "embedded-graphql"
+    assert result.urls == ["https://ig/large.mp4"]
+    assert result.caption == "IG caption"
+
+
+def test_instagram_carousel_extracts_photos_and_caption(settings, provider) -> None:
+    data = {"__bbox": {"result": {"data": {"xdt_api__v1__media__shortcode__web_info": {"items": [{
+        "caption": {"text": "Carousel caption"},
+        "carousel_media": [
+            {"image_versions2": {"candidates": [
+                {"url": "https://ig/1_sm.jpg", "width": 320, "height": 320},
+                {"url": "https://ig/1_lg.jpg", "width": 1080, "height": 1080},
+            ]}},
+            {"image_versions2": {"candidates": [
+                {"url": "https://ig/2_lg.jpg", "width": 1080, "height": 1350},
+            ]}},
+        ],
+    }]}}}}}
+    client = FakeClient(get={"instagram.com/p/": FakeResponse(
+        text=json_script(data), url="https://www.instagram.com/p/DgCQYIQmi4X/"
+    )})
+    ctx = make_ctx(settings, provider, "instagram", "https://kkinstagram.com/p/DgCQYIQmi4X/", client)
+
+    result = asyncio.run(InstagramResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.urls == ["https://ig/1_lg.jpg", "https://ig/2_lg.jpg"]
+    assert result.caption == "Carousel caption"
+
+
+def test_youtube_uses_innertube_direct_url(settings, provider) -> None:
+    client = FakeClient(
+        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
+        post={"youtubei/v1/player": {
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"formats": [{"itag": 18, "mimeType": "video/mp4",
+                                           "url": "https://yt/video.mp4"}]},
+        }},
+    )
+    ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", client)
+
+    result = asyncio.run(YouTubeResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "innertube-android"
+    assert result.urls == ["https://yt/video.mp4"]
+
+
+def test_youtube_music_prefers_opus_audio(settings, provider) -> None:
+    client = FakeClient(
+        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
+        post={"youtubei/v1/player": {
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "formats": [{"itag": 18, "mimeType": "video/mp4", "url": "https://yt/video.mp4"}],
+                "adaptiveFormats": [
+                    {"itag": 140, "mimeType": 'audio/mp4; codecs="mp4a.40.2"', "bitrate": 131000, "url": "https://yt/a.m4a"},
+                    {"itag": 251, "mimeType": 'audio/webm; codecs="opus"', "bitrate": 150000, "url": "https://yt/a.opus"},
+                ],
+            },
+        }},
+    )
+    ctx = make_ctx(
+        settings, provider, "youtube",
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+        client, dry_run=True,
+    )
+
+    result = asyncio.run(YouTubeResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.urls == ["https://yt/a.opus"]
+
+
+def test_reddit_prefers_oauth_when_bearer_is_available(settings, provider) -> None:
+    listing = [{"data": {"children": [{"data": {
+        "url": "https://i.redd.it/pic.jpg", "is_video": False, "title": "Reddit title",
+    }}]}}]
+    client = FakeClient(
+        get={"reddit.com/r/ReZero/s/": FakeResponse(
+            url="https://www.reddit.com/r/ReZero/comments/abc123/post/"
+        )},
+        json={"oauth.reddit.com/comments/abc123": listing},
+        bearer="fake-token",
+    )
+    ctx = make_ctx(settings, provider, "reddit", "https://www.reddit.com/r/ReZero/s/abc123", client)
+
+    result = asyncio.run(RedditResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "oauth"
+    assert result.urls == ["https://i.redd.it/pic.jpg"]
+    assert result.caption == "Reddit title"
+
+
+def test_reddit_extracts_crosspost_video(settings, provider) -> None:
+    listing = [{"data": {"children": [{"data": {
+        "url": "https://v.redd.it/abc",
+        "is_video": False,
+        "title": "Crosspost cat",
+        "crosspost_parent_list": [{
+            "is_video": True,
+            "media": {"reddit_video": {"fallback_url": "https://v.redd.it/abc/CMAF_720.mp4"}},
+        }],
+    }}]}}]
+    client = FakeClient(json={"old.reddit.com/comments/xyz123": listing})
+    ctx = make_ctx(settings, provider, "reddit", "https://www.reddit.com/r/Kucing/comments/xyz123/post/", client)
+
+    result = asyncio.run(RedditResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.urls == ["https://v.redd.it/abc/CMAF_720.mp4"]
+    assert result.caption == "Crosspost cat"
+
+
+def test_x_syndication_media_details(settings, provider) -> None:
+    client = FakeClient(json={"cdn.syndication.twimg.com": {
+        "text": "X caption",
+        "mediaDetails": [{"media_url_https": "https://pbs.twimg.com/photo.jpg"}],
+    }})
+    ctx = make_ctx(settings, provider, "x", "https://x.com/user/status/123", client)
+
+    result = asyncio.run(XResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.urls == ["https://pbs.twimg.com/photo.jpg"]
+    assert result.caption == "X caption"
+
+
+def test_tiktok_ssr_playaddr(settings, provider) -> None:
+    html = '<script id="SIGI_STATE">{"ItemModule":{"abc":{"desc":"TT caption","video":{"playAddr":"https://tt/video.mp4"}}}}</script>'
+    client = FakeClient(get={"tiktok.com/@u/video/": FakeResponse(text=html)})
+    ctx = make_ctx(settings, provider, "tiktok", "https://www.tiktok.com/@u/video/abc", client)
+
+    result = asyncio.run(TikTokResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "tiktok-ssr"
+    assert result.urls == ["https://tt/video.mp4"]
+    assert result.caption == "TT caption"
+
+
+def test_tiktok_third_party_is_opt_in(settings, provider) -> None:
+    client = FakeClient(get={"tiktok.com/@u/video/": FakeResponse(text="<html>slardar</html>")})
+    ctx = make_ctx(settings, provider, "tiktok", "https://www.tiktok.com/@u/video/abc", client)
+    with pytest.raises(AuthRequired):
+        asyncio.run(TikTokResolver().resolve(ctx))
+
+
+def test_tiktok_third_party_fallback_when_enabled(settings, provider) -> None:
+    client = FakeClient(
+        get={"tiktok.com/@u/video/": FakeResponse(text="<html>slardar</html>")},
+        json={"tikwm.com/api/": {"code": 0, "data": {"hdplay": "https://tt/hd.mp4"}}},
+    )
+    ctx = make_ctx(
+        settings, provider, "tiktok", "https://www.tiktok.com/@u/video/abc",
+        client, allow_third_party=True,
+    )
+
+    result = asyncio.run(TikTokResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "tikwm-fallback"
+    assert result.urls == ["https://tt/hd.mp4"]
+    assert result.warnings

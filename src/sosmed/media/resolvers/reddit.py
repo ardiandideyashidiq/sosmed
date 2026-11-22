@@ -1,0 +1,168 @@
+"""Reddit resolver — httpx HTTP/2 shortlink probe + OAuth/old.reddit JSON."""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import re
+from pathlib import Path
+
+import orjson
+
+from ..errors import AuthRequired, ResolverFailed
+from ..extractors import expand_shortlink
+from ..models import AuthTier, MediaKind, MediaResult, Platform
+from ..transport import FetchError
+from .base import ResolveContext, Resolver, collect_many
+
+_RXDDIT_RE = re.compile(r"^(https?://)(?:www\.)?(?:rxddit|vxreddit)\.com/", re.IGNORECASE)
+_COMMENTS_RE = re.compile(r"/comments/([a-z0-9]+)/")
+_MEDIA_EXT_RE = re.compile(r"\.(jpg|jpeg|png|gif|mp4|webm)(\?|$)", re.IGNORECASE)
+
+UA = "python:sosmed:0.1 (by /u/anonymous)"
+_REJECTED_BEARERS: set[str] = set()
+
+
+def _bearer_id(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def _rejected_file(cache_dir: Path) -> Path:
+    return cache_dir / "rejected_bearers.json"
+
+
+def _is_bearer_rejected(token: str, cache_dir: Path, cache_enabled: bool) -> bool:
+    bid = _bearer_id(token)
+    if bid in _REJECTED_BEARERS:
+        return True
+    if not cache_enabled:
+        return False
+    path = _rejected_file(cache_dir)
+    if path.is_file():
+        try:
+            stored = orjson.loads(path.read_bytes())
+            if isinstance(stored, list):
+                _REJECTED_BEARERS.update(str(x) for x in stored)
+        except (OSError, ValueError):
+            pass
+    return bid in _REJECTED_BEARERS
+
+
+def _mark_bearer_rejected(token: str, cache_dir: Path, cache_enabled: bool) -> None:
+    bid = _bearer_id(token)
+    _REJECTED_BEARERS.add(bid)
+    if not cache_enabled:
+        return
+    path = _rejected_file(cache_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(orjson.dumps(sorted(_REJECTED_BEARERS)))
+    except OSError:
+        pass
+
+
+class RedditResolver(Resolver):
+    name = "reddit-json"
+    platforms = frozenset({Platform.REDDIT})
+    min_tier = AuthTier.NONE
+
+    async def resolve(self, ctx: ResolveContext) -> MediaResult | None:
+        url = _RXDDIT_RE.sub(r"\1www.reddit.com/", ctx.url)
+        match = _COMMENTS_RE.search(url)
+        if not match:
+            if hasattr(ctx.client, "probe_redirect"):
+                resolved_url = await expand_shortlink(
+                    ctx.client, url, headers={"User-Agent": UA}, stop_pattern=_COMMENTS_RE
+                )
+            else:
+                response = await ctx.client.get(
+                    url, headers={"User-Agent": UA}, follow=False, fast=True
+                )
+                resolved_url = response.headers.get("location") or str(response.url)
+            match = _COMMENTS_RE.search(resolved_url)
+        if not match:
+            return None
+        post_id = match.group(1)
+
+        headers = {"User-Agent": UA}
+        params = {"raw_json": "1", "limit": "1", "depth": "0"}
+        data = None
+        used_oauth = False
+        if ctx.client.bearer and not _is_bearer_rejected(
+            ctx.client.bearer, ctx.settings.cache_dir, ctx.settings.cache_enabled
+        ):
+            try:
+                data = await ctx.client.json(
+                    f"https://oauth.reddit.com/comments/{post_id}/.json",
+                    params=params,
+                    headers=headers,
+                    timeout=2.5,
+                    fast=True,
+                )
+                used_oauth = True
+            except FetchError as exc:
+                if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
+                    _mark_bearer_rejected(
+                        ctx.client.bearer, ctx.settings.cache_dir, ctx.settings.cache_enabled
+                    )
+                ctx.log.debug("oauth endpoint failed, falling back: {}", exc)
+
+        if data is None:
+            try:
+                data = await ctx.client.json(
+                    f"https://old.reddit.com/comments/{post_id}/.json",
+                    params=params,
+                    headers=headers,
+                    fast=True,
+                )
+            except (FetchError, ValueError) as exc:
+                raise AuthRequired("cookies", "all Reddit JSON endpoints failed") from exc
+
+        post = data[0]["data"]["children"][0]["data"]
+        urls = self._media_urls(post)
+        if not urls:
+            raise ResolverFailed(self.name, "no media in post")
+        title = str(post.get("title") or "").strip()
+        selftext = str(post.get("selftext") or "").strip()
+        caption = f"{title}\n\n{selftext[:400]}" if selftext else title
+        result = MediaResult(
+            platform=Platform.REDDIT,
+            via="oauth" if used_oauth else "public-json",
+            caption=caption[:1000] or None,
+        )
+        entries = [
+            (
+                source,
+                f"reddit_{post_id}_{index:02d}",
+                MediaKind.PHOTO if ("i.redd.it" in source or "preview.redd.it" in source) else MediaKind.VIDEO,
+                "i.redd.it" in source or "preview.redd.it" in source,
+            )
+            for index, source in enumerate(urls)
+        ]
+        await collect_many(ctx, result, entries, referer="https://www.reddit.com/")
+        return result
+
+    @staticmethod
+    def _media_urls(post: dict) -> list[str]:
+        urls: list[str] = []
+        metadata = post.get("media_metadata") or {}
+        for item in (post.get("gallery_data") or {}).get("items", []):
+            source = (metadata.get(item.get("media_id")) or {}).get("s") or {}
+            for key in ("mp4", "gif", "u"):
+                if source.get(key):
+                    urls.append(html.unescape(source[key]))
+                    break
+        direct = post.get("url_overridden_by_dest") or post.get("url") or ""
+        if _MEDIA_EXT_RE.search(direct):
+            urls.append(html.unescape(direct))
+        if post.get("is_video"):
+            video = ((post.get("media") or {}).get("reddit_video") or {}).get("fallback_url")
+            if video:
+                urls.append(html.unescape(video))
+        if not urls:
+            for parent in post.get("crosspost_parent_list") or ():
+                if isinstance(parent, dict):
+                    urls.extend(RedditResolver._media_urls(parent))
+                    if urls:
+                        break
+        return [u for u in dict.fromkeys(urls) if u.startswith("http")]

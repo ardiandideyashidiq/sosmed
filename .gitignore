@@ -1,0 +1,22 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Credentials — never commit session cookies or env files
+cookies/
+*.cookie
+*.cookies.txt
+.env
+.env.*
+!.env.example
+
+# Runtime artifacts
+logs/
+out/
