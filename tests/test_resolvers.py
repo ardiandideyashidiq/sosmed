@@ -121,6 +121,42 @@ def test_facebook_logged_in_delivery_fragment_extracts_correlated_caption(settin
     assert result.caption == "Cat reel caption"
 
 
+def test_facebook_share_post_fallback_to_cookies_does_not_abort_early(settings, provider) -> None:
+    decoy_chunk = sjs_block({"actor": {"photo_image": {"uri": "https://cdn/avatar.jpg"}}}).encode()
+    story_chunk = sjs_block({
+        "url": "https://www.facebook.com/permalink.php?story_fbid=pfbid02abc&id=1",
+        "message": {"text": "Target post caption"},
+        "attachments": [{"media": {"__typename": "Photo", "id": "777"}}],
+    }).encode()
+    photo_chunk = sjs_block({
+        "id": "777",
+        "photo_image": {"uri": "https://cdn/target.jpg"},
+    }).encode()
+    final_url = "https://www.facebook.com/permalink.php?story_fbid=pfbid02abc&id=1"
+
+    class _StreamingFakeClient(FakeClient):
+        async def stream_until(self, url, stop_check, *, headers=None, anon=False, **_kwargs):
+            if anon:
+                return b"<html><title>Log in to Facebook</title></html>", final_url
+            buf = bytearray()
+            for chunk in (decoy_chunk, story_chunk, photo_chunk):
+                buf.extend(chunk)
+                if stop_check(buf):
+                    break
+            return bytes(buf), final_url
+
+    client = _StreamingFakeClient()
+    client.cookies = object()  # type: ignore[assignment]
+    ctx = make_ctx(settings, provider, "facebook", "https://www.facebook.com/share/p/193ftJ6odW/", client)
+
+    result = asyncio.run(FacebookResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "relay-data"
+    assert result.urls == ["https://cdn/target.jpg"]
+    assert result.caption == "Target post caption"
+
+
 def test_instagram_video_versions_are_used(settings, provider) -> None:
     data = {"__bbox": {"result": {"data": {"xig_polaris_media": {
         "if_not_gated_logged_out": {

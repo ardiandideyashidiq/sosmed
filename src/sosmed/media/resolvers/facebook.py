@@ -53,6 +53,10 @@ def _fb_stop_for_video(video_id: str):
     return _stop
 
 
+def _no_stop(_buf: bytes | bytearray) -> bool:
+    return False
+
+
 _GENERAL_STOP_NEEDLES = (*_PLAYABLE_BYTES, b"photo_image")
 
 
@@ -64,11 +68,14 @@ class FacebookResolver(Resolver):
     async def _fetch_page(self, ctx: ResolveContext, pre_vid: str, *, anon: bool) -> tuple[bytes, str]:
         headers = ctx.cookies.headers_for(Platform.FACEBOOK)
         if hasattr(ctx.client, "stream_until"):
-            stop = (
-                _fb_stop_for_video(pre_vid)
-                if pre_vid
-                else make_script_stop(*_GENERAL_STOP_NEEDLES)
-            )
+            if pre_vid:
+                stop = _fb_stop_for_video(pre_vid)
+            elif anon:
+                stop = make_script_stop(*_GENERAL_STOP_NEEDLES)
+            else:
+                # Logged-in SSR omits og:image and emits unrelated photo_image/playable
+                # blocks before the target post; stream the full response (up to max_bytes).
+                stop = _no_stop
             return await ctx.client.stream_until(ctx.url, stop, headers=headers, anon=anon)
         response = await ctx.client.get(ctx.url, headers=headers)
         return response.content, str(response.url)
