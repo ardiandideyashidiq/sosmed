@@ -594,3 +594,85 @@ def test_queue_logs_progress_bar_and_skips_duplicate_edits(tmp_path: Path) -> No
     assert len(edits) == len(set(edits))
     assert any("download [" in msg and "50% (50/100 B)" in msg for msg in messages)
     assert any("upload [" in msg and "100%" in msg for msg in messages)
+
+
+def test_sender_sets_allow_sending_without_reply(tmp_path: Path) -> None:
+    from aiogram.types import ReplyParameters
+
+    media = tmp_path / "video.mp4"
+    media.write_bytes(b"v" * 10)
+    result = MediaResult(
+        platform=Platform.INSTAGRAM,
+        via="test",
+        items=[MediaItem(MediaKind.VIDEO, media, "https://example/video.mp4", "video/mp4", 10)],
+    )
+    seen: dict[str, object] = {}
+
+    class FakeBot:
+        async def send_video(self, **kwargs):
+            seen.update(kwargs)
+            return SimpleNamespace(message_id=99)
+
+    sent, skipped = asyncio.run(send_result(FakeBot(), -100, result, 50 * 1024 * 1024, reply_to=777))
+
+    assert (sent, skipped) == (1, 0)
+    rp = seen.get("reply_parameters")
+    assert isinstance(rp, ReplyParameters)
+    assert rp.message_id == 777
+    assert rp.allow_sending_without_reply is True
+    assert "reply_to_message_id" not in seen
+
+
+def test_sender_retries_without_reply_when_target_disappeared(tmp_path: Path) -> None:
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendVideo
+
+    media = tmp_path / "video.mp4"
+    media.write_bytes(b"v" * 10)
+    result = MediaResult(
+        platform=Platform.INSTAGRAM,
+        via="test",
+        items=[MediaItem(MediaKind.VIDEO, media, "https://example/video.mp4", "video/mp4", 10)],
+    )
+    calls: list[dict[str, object]] = []
+
+    class FakeBot:
+        async def send_video(self, **kwargs):
+            calls.append(dict(kwargs))
+            if "reply_parameters" in kwargs:
+                raise TelegramBadRequest(
+                    method=SendVideo(chat_id=-100, video="x"),
+                    message="Bad Request: message to be replied not found",
+                )
+            return SimpleNamespace(message_id=101)
+
+    sent, skipped = asyncio.run(send_result(FakeBot(), -100, result, 50 * 1024 * 1024, reply_to=777))
+
+    assert (sent, skipped) == (1, 0)
+    assert len(calls) == 2
+    assert "reply_parameters" in calls[0]
+    assert "reply_parameters" not in calls[1]
+
+
+def test_sender_propagates_unrelated_bad_request(tmp_path: Path) -> None:
+    import pytest
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendVideo
+
+    media = tmp_path / "video.mp4"
+    media.write_bytes(b"v" * 10)
+    result = MediaResult(
+        platform=Platform.INSTAGRAM,
+        via="test",
+        items=[MediaItem(MediaKind.VIDEO, media, "https://example/video.mp4", "video/mp4", 10)],
+    )
+
+    class FakeBot:
+        async def send_video(self, **kwargs):
+            raise TelegramBadRequest(
+                method=SendVideo(chat_id=-100, video="x"),
+                message="Bad Request: wrong file identifier",
+            )
+
+    with pytest.raises(TelegramBadRequest, match="wrong file identifier"):
+        asyncio.run(send_result(FakeBot(), -100, result, 50 * 1024 * 1024, reply_to=777))

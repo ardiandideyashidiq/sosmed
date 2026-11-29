@@ -41,7 +41,7 @@ def _require_admin(message: Message, config: BotConfig, command: str) -> bool:
 @router.message(CommandStart())
 async def start(message: Message, config: BotConfig) -> None:
     msg = build_help_message(_is_admin(message, config))
-    await message.reply(**msg.as_kwargs())
+    await message.reply(**msg.as_kwargs(), allow_sending_without_reply=True)
 
 
 @router.message(Command("allowgroup"))
@@ -49,11 +49,14 @@ async def allowgroup(message: Message, config: BotConfig, chats: AllowedChatsSto
     if not _require_admin(message, config, "allowgroup"):
         return
     if message.chat.type not in {"group", "supergroup"}:
-        await message.reply(**build_group_only_message().as_kwargs())
+        await message.reply(**build_group_only_message().as_kwargs(), allow_sending_without_reply=True)
         return
     added = chats.add(message.chat.id)
     action = "ditambahkan ke daftar" if added else "sudah ada di daftar"
-    await message.reply(**build_group_updated_message(message.chat.id, action).as_kwargs())
+    await message.reply(
+        **build_group_updated_message(message.chat.id, action).as_kwargs(),
+        allow_sending_without_reply=True,
+    )
 
 
 @router.message(Command("denygroup"))
@@ -61,11 +64,14 @@ async def denygroup(message: Message, config: BotConfig, chats: AllowedChatsStor
     if not _require_admin(message, config, "denygroup"):
         return
     if message.chat.type not in {"group", "supergroup"}:
-        await message.reply(**build_group_only_message().as_kwargs())
+        await message.reply(**build_group_only_message().as_kwargs(), allow_sending_without_reply=True)
         return
     removed = chats.remove(message.chat.id)
     action = "dihapus dari daftar" if removed else "tidak ada di daftar"
-    await message.reply(**build_group_updated_message(message.chat.id, action).as_kwargs())
+    await message.reply(
+        **build_group_updated_message(message.chat.id, action).as_kwargs(),
+        allow_sending_without_reply=True,
+    )
 
 
 @router.message(Command("groups"))
@@ -74,7 +80,10 @@ async def list_groups(message: Message, config: BotConfig, chats: AllowedChatsSt
         return
     env_ids = sorted(config.env_allowed_chat_ids)
     stored = chats.ids()
-    await message.reply(**build_groups_list_message(env_ids, stored).as_kwargs())
+    await message.reply(
+        **build_groups_list_message(env_ids, stored).as_kwargs(),
+        allow_sending_without_reply=True,
+    )
 
 
 @router.message(F.text | F.caption)
@@ -115,5 +124,6 @@ async def handle_links(
     )
     if enqueued.dropped > 0:
         await message.reply(
-            **build_queue_full_message(config.max_queue_per_chat, enqueued.dropped).as_kwargs()
+            **build_queue_full_message(config.max_queue_per_chat, enqueued.dropped).as_kwargs(),
+            allow_sending_without_reply=True,
         )

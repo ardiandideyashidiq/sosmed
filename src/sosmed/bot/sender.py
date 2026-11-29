@@ -7,8 +7,8 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from aiogram.exceptions import TelegramRetryAfter
-from aiogram.types import FSInputFile, LinkPreviewOptions
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.types import FSInputFile, LinkPreviewOptions, ReplyParameters
 from aiogram.utils.formatting import (
     Bold,
     Code,
@@ -185,6 +185,26 @@ async def _with_retry_after(call: Callable[[], Awaitable[Any]], retries: int = 2
     return None
 
 
+async def _send_with_fallback(
+    base: dict[str, Any],
+    call: Callable[[], Awaitable[Any]],
+) -> Any:
+    try:
+        return await _with_retry_after(call)
+    except TelegramBadRequest as exc:
+        if "message to be replied not found" not in str(exc).lower():
+            raise
+        if "reply_parameters" not in base and "reply_to_message_id" not in base:
+            raise
+        logger.debug(
+            "reply target disappeared in chat {}, retrying without reply",
+            base.get("chat_id"),
+        )
+        base.pop("reply_parameters", None)
+        base.pop("reply_to_message_id", None)
+        return await _with_retry_after(call)
+
+
 async def send_result(
     bot: Any,
     chat_id: int,
@@ -199,19 +219,24 @@ async def send_result(
     skipped = [item for item in result.items if item.size > max_upload_bytes]
     base: dict[str, Any] = {"chat_id": chat_id}
     if reply_to:
-        base["reply_to_message_id"] = reply_to
+        base["reply_parameters"] = ReplyParameters(
+            message_id=reply_to,
+            allow_sending_without_reply=True,
+        )
     if message_thread_id:
         base["message_thread_id"] = message_thread_id
 
     for item in skipped:
         warning = build_oversized_item_message(item.path.name, item.size, max_upload_bytes)
-        await bot.send_message(**base, **warning.as_kwargs())
+        await _send_with_fallback(base, lambda w=warning: bot.send_message(**base, **w.as_kwargs()))
 
     if not sendable:
         if not skipped:
             msg_kwargs = text_message_kwargs(result)
             if msg_kwargs:
-                msg = await _with_retry_after(lambda: bot.send_message(**base, **msg_kwargs))
+                msg = await _send_with_fallback(
+                    base, lambda: bot.send_message(**base, **msg_kwargs)
+                )
                 logger.info("sent text message_id={}", getattr(msg, "message_id", None))
                 return 1, 0
         return 0, len(skipped)
@@ -226,13 +251,14 @@ async def send_result(
             method, key, extra = bot.send_audio, "audio", {}
         else:
             method, key, extra = bot.send_video, "video", {"supports_streaming": True}
-        msg = await _with_retry_after(
+        msg = await _send_with_fallback(
+            base,
             lambda: method(
                 **base,
                 **{key: FSInputFile(item.path, chunk_size=UPLOAD_CHUNK_SIZE)},
                 **extra,
                 **cap,
-            )
+            ),
         )
         logger.info(
             "sent {} message_id={} ({} bytes)",
@@ -267,7 +293,7 @@ async def send_result(
                 add_kwargs["parse_mode"] = effective_cap.get("parse_mode")
             group.add(**add_kwargs)
         media = group.build()
-        await _with_retry_after(lambda m=media: bot.send_media_group(**base, media=m))
+        await _send_with_fallback(base, lambda m=media: bot.send_media_group(**base, media=m))
         sent += len(chunk)
         logger.info("sent media group with {} items", len(chunk))
     return sent, len(skipped)
