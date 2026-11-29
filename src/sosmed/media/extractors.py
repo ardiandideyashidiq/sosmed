@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import orjson
@@ -12,6 +12,32 @@ import orjson
 _OG_IMAGE_RE = re.compile(rb'<meta\s+property=["\']og:image["\']\s+content=["\']([^"\']+)["\']')
 _OG_DESC_RE = re.compile(rb'<meta\s+property=["\']og:description["\']\s+content=["\']([^"\']+)["\']')
 _SCRIPT_END = b"</script>"
+
+
+def make_script_stop(*needles: bytes) -> Callable[[bytes | bytearray], bool]:
+    """Return an O(N) incremental stop_check that fires once any needle's </script> arrives."""
+    max_needle = max((len(n) for n in needles), default=0)
+    prev_len = 0
+    found_pos: int | None = None
+
+    def _stop(buf: bytes | bytearray) -> bool:
+        nonlocal prev_len, found_pos
+        if found_pos is None:
+            start = max(0, prev_len - max_needle)
+            for needle in needles:
+                pos = buf.find(needle, start)
+                if pos >= 0:
+                    found_pos = pos
+                    break
+        if found_pos is not None:
+            end_start = max(found_pos, prev_len - len(_SCRIPT_END))
+            if buf.find(_SCRIPT_END, end_start) >= 0:
+                prev_len = len(buf)
+                return True
+        prev_len = len(buf)
+        return False
+
+    return _stop
 
 
 def clean_caption(text: str | None, *, limit: int = 1000) -> str | None:

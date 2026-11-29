@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from ..errors import AuthRequired, ResolverFailed
-from ..extractors import clean_caption, expand_shortlink
+from ..extractors import clean_caption, expand_shortlink, make_script_stop
 from ..models import AuthTier, MediaKind, MediaResult, Platform
 from ..transport import balanced_object
 from .base import ResolveContext, Resolver, collect
@@ -18,14 +18,7 @@ _TT_MIRROR_RE = re.compile(
     r"^(https?://)(?:www\.)?(?:vxtiktok|tnktok|tfxktok)\.com/", re.IGNORECASE
 )
 _VIDEO_URL_RE = re.compile(r"/@[^/]+/(?:video|photo)/\d+")
-
-
-def _tiktok_stop(buf: bytes) -> bool:
-    for marker in (b"__UNIVERSAL_DATA_FOR_REHYDRATION__", b"SIGI_STATE"):
-        pos = buf.find(marker)
-        if pos >= 0 and buf.find(b"</script>", pos) >= 0:
-            return True
-    return False
+_TIKTOK_MARKERS = (b"__UNIVERSAL_DATA_FOR_REHYDRATION__", b"SIGI_STATE")
 
 
 class TikTokResolver(Resolver):
@@ -42,7 +35,9 @@ class TikTokResolver(Resolver):
             )
 
         if hasattr(ctx.client, "stream_until"):
-            raw, final_url = await ctx.client.stream_until(target_url, _tiktok_stop, headers=headers)
+            raw, final_url = await ctx.client.stream_until(
+                target_url, make_script_stop(*_TIKTOK_MARKERS), headers=headers
+            )
             page = raw.decode("utf-8", "replace")
         else:
             response = await ctx.client.get(target_url, headers=headers)

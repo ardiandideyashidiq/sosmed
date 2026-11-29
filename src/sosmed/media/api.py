@@ -212,7 +212,7 @@ async def fetch_media_async(request: MediaRequest) -> MediaResult:
                     else:
                         result.source_url = request.url
                         if not request.dry_run and result.items:
-                            cache.put(key, result)
+                            await asyncio.to_thread(cache.put, key, result)
                         return result
 
             started = time.monotonic()
@@ -222,7 +222,7 @@ async def fetch_media_async(request: MediaRequest) -> MediaResult:
             if settings.cache_enabled and result:
                 link_cache.put(key, _to_resolved_links(result, elapsed_ms))
             if settings.cache_enabled and not request.dry_run:
-                cache.put(key, result)
+                await asyncio.to_thread(cache.put, key, result)
             return result
     finally:
         reset_request_id(token)

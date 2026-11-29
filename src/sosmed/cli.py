@@ -2,25 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
+from typing import Any
 
 import rich_click as click
-from rich.console import Console
-from rich.filesize import decimal
-from rich.panel import Panel
-from rich.table import Table
 
-from .env import load_env
-from .media import (
-    MediaError,
-    MediaRequest,
-    Settings,
-    configure,
-    fetch_media,
-    shutdown,
-)
-from .media.cookie_vault import lock_cookies, unlock_cookies
+# Lazily populated in main(); declared at module level so tests can monkeypatch them.
+configure: Any = None
+fetch_media: Any = None
+shutdown: Any = None
 
 click.rich_click.SHOW_ARGUMENTS = True
 click.rich_click.MAX_WIDTH = 100
@@ -38,11 +28,13 @@ HELP_CONFIG = click.RichHelpConfiguration(
     style_options_panel_border="dim",
 )
 
-console = Console()
-error_console = Console(stderr=True)
+def _render(result: Any) -> None:
+    from rich.console import Console
+    from rich.filesize import decimal
+    from rich.panel import Panel
+    from rich.table import Table
 
-
-def _render(result) -> None:
+    console = Console()
     console.print(
         Panel.fit(
             f"[bold]{result.platform.value}[/]  via  [cyan]{result.via}[/]",
@@ -106,32 +98,58 @@ def main(
     **extra: object,
 ) -> None:
     """Download media from Facebook, YouTube, TikTok, Instagram, Reddit and X."""
+    from .env import load_env
+    from .media.config import Settings
+
     load_env()
     settings = Settings.from_env()
     if lock_cookies_flag or extra.get("lock_cookies"):
+        from rich.console import Console
+
+        from .media.cookie_vault import lock_cookies
+
         password = click.prompt("Vault password", hide_input=True, confirmation_prompt=True)
         try:
             count = lock_cookies(settings.cookie_dir, vault, password)
         except (OSError, ValueError) as exc:
-            error_console.print(f"[bold red]lock failed:[/] {exc}")
+            Console(stderr=True).print(f"[bold red]lock failed:[/] {exc}")
             raise SystemExit(1) from exc
-        console.print(f"[green]Encrypted {count} cookie file(s) -> {vault}[/]")
+        Console().print(f"[green]Encrypted {count} cookie file(s) -> {vault}[/]")
         return
 
     if unlock_cookies_flag or extra.get("unlock_cookies"):
+        from rich.console import Console
+
+        from .media.cookie_vault import unlock_cookies
+
         password = click.prompt("Vault password", hide_input=True)
         try:
             count = unlock_cookies(vault, settings.cookie_dir, password)
         except (OSError, ValueError) as exc:
-            error_console.print(f"[bold red]unlock failed:[/] {exc}")
+            Console(stderr=True).print(f"[bold red]unlock failed:[/] {exc}")
             raise SystemExit(1) from exc
-        console.print(f"[green]Decrypted {count} cookie file(s) -> {settings.cookie_dir}[/]")
+        Console().print(f"[green]Decrypted {count} cookie file(s) -> {settings.cookie_dir}[/]")
         return
 
     if not url:
         raise click.UsageError("Missing argument 'URL'.")
 
-    configure(Settings(verbose=not quiet))
+    import asyncio
+
+    from .media.errors import MediaError
+    from .media.models import MediaRequest
+
+    cfg_fn = configure
+    fetch_fn = fetch_media
+    shut_fn = shutdown
+    if cfg_fn is None or fetch_fn is None or shut_fn is None:
+        from .media import api as media_api
+
+        cfg_fn = cfg_fn or media_api.configure
+        fetch_fn = fetch_fn or media_api.fetch_media
+        shut_fn = shut_fn or media_api.shutdown
+
+    cfg_fn(Settings(verbose=not quiet))
     request = MediaRequest(
         url=url,
         out_dir=out,
@@ -139,9 +157,12 @@ def main(
         allow_third_party=third_party,
     )
     try:
-        result = fetch_media(request)
+        result = fetch_fn(request)
     except MediaError as exc:
-        error_console.print(
+        from rich.console import Console
+        from rich.panel import Panel
+
+        Console(stderr=True).print(
             Panel.fit(
                 f"[bold red]{type(exc).__name__}[/]: {exc}",
                 title="[bold red]download failed[/]",
@@ -150,7 +171,7 @@ def main(
         )
         raise SystemExit(1) from exc
     _render(result)
-    asyncio.run(shutdown())
+    asyncio.run(shut_fn())
 
 
 if __name__ == "__main__":  # pragma: no cover

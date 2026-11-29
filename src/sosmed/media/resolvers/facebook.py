@@ -6,7 +6,12 @@ import html
 import re
 
 from ..errors import ResolverFailed
-from ..extractors import clean_caption, extract_og_meta, iter_json_scripts
+from ..extractors import (
+    clean_caption,
+    extract_og_meta,
+    iter_json_scripts,
+    make_script_stop,
+)
 from ..models import AuthTier, MediaKind, MediaResult, Platform
 from ..transport import find_blocks, first_block
 from .base import ResolveContext, Resolver, collect, collect_many
@@ -29,7 +34,7 @@ _PLAYABLE_BYTES = tuple(k.encode() for k in PLAYABLE_KEYS)
 def _fb_stop_for_video(video_id: str):
     vid_bytes = video_id.encode()
 
-    def _stop(buf: bytes) -> bool:
+    def _stop(buf: bytes | bytearray) -> bool:
         pos = 0
         while True:
             idx = buf.find(vid_bytes, pos)
@@ -48,12 +53,7 @@ def _fb_stop_for_video(video_id: str):
     return _stop
 
 
-def _fb_stop_general(buf: bytes) -> bool:
-    for needle in (*_PLAYABLE_BYTES, b"photo_image"):
-        pos = buf.find(needle)
-        if pos >= 0 and buf.find(b"</script>", pos) >= 0:
-            return True
-    return False
+_GENERAL_STOP_NEEDLES = (*_PLAYABLE_BYTES, b"photo_image")
 
 
 class FacebookResolver(Resolver):
@@ -64,7 +64,11 @@ class FacebookResolver(Resolver):
     async def _fetch_page(self, ctx: ResolveContext, pre_vid: str, *, anon: bool) -> tuple[bytes, str]:
         headers = ctx.cookies.headers_for(Platform.FACEBOOK)
         if hasattr(ctx.client, "stream_until"):
-            stop = _fb_stop_for_video(pre_vid) if pre_vid else _fb_stop_general
+            stop = (
+                _fb_stop_for_video(pre_vid)
+                if pre_vid
+                else make_script_stop(*_GENERAL_STOP_NEEDLES)
+            )
             return await ctx.client.stream_until(ctx.url, stop, headers=headers, anon=anon)
         response = await ctx.client.get(ctx.url, headers=headers)
         return response.content, str(response.url)

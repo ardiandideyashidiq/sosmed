@@ -7,9 +7,9 @@ import re
 import orjson
 
 from ..errors import ResolverFailed
-from ..extractors import clean_caption
+from ..extractors import clean_caption, make_script_stop
 from ..models import AuthTier, MediaKind, MediaResult, Platform
-from ..transport import embedded_query_data, find_blocks
+from ..transport import embedded_query_data, find_blocks, first_block
 from .base import ResolveContext, Resolver, best_by_area, collect, collect_many
 
 _SCRIPT_MARKER = b'<script type="application/json"'
@@ -18,14 +18,6 @@ _IG_MIRROR_RE = re.compile(
     re.IGNORECASE,
 )
 _IG_NEEDLES = (b"video_versions", b"image_versions2", b"carousel_media", b"xig_user_by_username")
-
-
-def _ig_stop(buf: bytes) -> bool:
-    for needle in _IG_NEEDLES:
-        pos = buf.find(needle)
-        if pos >= 0 and buf.find(b"</script>", pos) >= 0:
-            return True
-    return False
 
 
 class InstagramResolver(Resolver):
@@ -37,7 +29,9 @@ class InstagramResolver(Resolver):
         headers = ctx.cookies.headers_for(Platform.INSTAGRAM)
         url = _IG_MIRROR_RE.sub(r"\1www.instagram.com/", ctx.url)
         if hasattr(ctx.client, "stream_until"):
-            page_bytes, _ = await ctx.client.stream_until(url, _ig_stop, headers=headers)
+            page_bytes, _ = await ctx.client.stream_until(
+                url, make_script_stop(*_IG_NEEDLES), headers=headers
+            )
         else:
             page_bytes = (await ctx.client.get(url, headers=headers)).content
 
@@ -65,9 +59,8 @@ class InstagramResolver(Resolver):
         result = MediaResult(platform=Platform.INSTAGRAM, via=self.name)
 
         # 1. Carousel post (photos and/or videos)
-        carousel_nodes = find_blocks(blocks, lambda o: bool(o.get("carousel_media")))
-        if carousel_nodes:
-            node = carousel_nodes[0]
+        node = first_block(blocks, lambda o: bool(o.get("carousel_media")))
+        if node:
             entries: list[tuple[str, str, MediaKind, bool]] = []
             for idx, slide in enumerate((node.get("carousel_media") or [])[: ctx.request.limit]):
                 if not isinstance(slide, dict):
@@ -86,9 +79,8 @@ class InstagramResolver(Resolver):
                 return result
 
         # 2. Single video / reel
-        video_nodes = find_blocks(blocks, lambda o: bool(o.get("video_versions")))
-        if video_nodes:
-            node = video_nodes[0]
+        node = first_block(blocks, lambda o: bool(o.get("video_versions")))
+        if node:
             source = best_by_area(node.get("video_versions") or [])
             if source:
                 result.caption = self._caption(node)
@@ -99,14 +91,13 @@ class InstagramResolver(Resolver):
                 return result
 
         # 3. Single photo post
-        photo_nodes = find_blocks(
+        node = first_block(
             blocks,
             lambda o: bool((o.get("image_versions2") or {}).get("candidates"))
             if isinstance(o.get("image_versions2"), dict)
             else False,
         )
-        if photo_nodes:
-            node = photo_nodes[0]
+        if node:
             candidates = (node.get("image_versions2") or {}).get("candidates") or []
             source = best_by_area(candidates)
             if source:

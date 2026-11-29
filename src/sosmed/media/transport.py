@@ -120,6 +120,16 @@ class Client:
         self.settings = settings
         self.cookies = cookies
         self.bearer = next((c.value for c in cookies if c.name == "token_v2"), None) if cookies else None
+        self._cookie_entries: tuple[tuple[str, str, str], ...] = (
+            tuple(
+                (c.domain.lstrip(".").lower(), c.name, c.value)
+                for c in cookies
+                if c.value is not None
+            )
+            if cookies
+            else ()
+        )
+        self._cookie_host_cache: dict[str, dict[str, str] | None] = {}
         self.log = get_logger()
 
     async def __aenter__(self) -> Self:
@@ -135,15 +145,19 @@ class Client:
         return merged
 
     def _httpx_cookies(self, url: str) -> dict[str, str] | None:
-        if not self.cookies:
+        if not self._cookie_entries:
             return None
         host = (urlparse(url).hostname or "").lower()
+        if host in self._cookie_host_cache:
+            return self._cookie_host_cache[host]
         matched = {
-            c.name: c.value
-            for c in self.cookies
-            if c.value is not None and host.endswith(c.domain.lstrip(".").lower())
+            name: value
+            for domain, name, value in self._cookie_entries
+            if host.endswith(domain)
         }
-        return matched or None
+        result = matched or None
+        self._cookie_host_cache[host] = result
+        return result
 
     # --- Fast API / JSON / Redirect path (httpx HTTP/2) ---
 
@@ -320,7 +334,7 @@ class Client:
     async def stream_until(
         self,
         url: str,
-        stop_check: Callable[[bytes], bool],
+        stop_check: Callable[[bytes | bytearray], bool],
         *,
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
@@ -348,7 +362,7 @@ class Client:
                     if not chunk:
                         continue
                     buf.extend(chunk)
-                    if stop_check(bytes(buf)) or len(buf) >= max_bytes:
+                    if stop_check(buf) or len(buf) >= max_bytes:
                         break
         except FetchError:
             raise
