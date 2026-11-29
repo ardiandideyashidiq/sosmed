@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import FSInputFile, LinkPreviewOptions
-from aiogram.utils.formatting import Bold, ExpandableBlockQuote, Italic, Text, TextLink
+from aiogram.utils.formatting import (
+    Bold,
+    Code,
+    ExpandableBlockQuote,
+    Italic,
+    Text,
+    TextLink,
+)
 from aiogram.utils.media_group import MediaGroupBuilder
 from loguru import logger
 
@@ -34,16 +42,79 @@ def build_caption(result: MediaResult) -> str | None:
     return truncate_utf16(text, CAPTION_LIMIT)
 
 
-def _format_body_parts(text: str, *, expand_long_body: bool) -> list[object]:
+_INLINE_MD_RE = re.compile(
+    r"\[([^\[\]\n]+)\]\((https?://[^\s)]+)\)"
+    r"|`([^`\n]+)`"
+    r"|\*\*([^*\n]+)\*\*"
+)
+
+
+def _parse_inline_markdown(text: str) -> list[object]:
+    """Convert inline Markdown links, code spans, and bold into aiogram Text nodes."""
+    parts: list[object] = []
+    pos = 0
+    for match in _INLINE_MD_RE.finditer(text):
+        if match.start() > pos:
+            parts.append(text[pos : match.start()])
+        label, url, code_span, bold_span = match.groups()
+        if label is not None and url is not None:
+            parts.append(TextLink(label, url=url) if label.strip() else match.group(0))
+        elif code_span is not None:
+            parts.append(Code(code_span))
+        elif bold_span is not None:
+            parts.append(Bold(bold_span))
+        pos = match.end()
+    if pos < len(text):
+        parts.append(text[pos:])
+    return parts or [text]
+
+
+def _node_text(node: object) -> str:
+    return node if isinstance(node, str) else node.render()[0]  # type: ignore[attr-defined]
+
+
+def _truncate_nodes(nodes: list[object], max_len: int) -> list[object]:
+    """Truncate formatted nodes to max_len UTF-16 code units without breaking entities."""
+    if max_len <= 0:
+        return []
+    out: list[object] = []
+    used = 0
+    for node in nodes:
+        text = _node_text(node)
+        n_len = utf16_len(text)
+        if used + n_len <= max_len:
+            out.append(node)
+            used += n_len
+            continue
+        remaining = max_len - used
+        if remaining > 0:
+            if isinstance(node, str):
+                out.append(truncate_utf16(node, remaining))
+            elif isinstance(node, (Bold, ExpandableBlockQuote)):
+                inner = _truncate_nodes(list(node), remaining)
+                if inner:
+                    out.append(type(node)(*inner))
+            elif remaining >= 1:
+                out.append("…")
+        break
+    return out
+
+
+def _format_body_parts(text: str, *, expand_long_body: bool, max_len: int) -> list[object]:
     if not expand_long_body or "\n\n" not in text:
-        return [text]
+        return _truncate_nodes(_parse_inline_markdown(text), max_len)
     title, rest = text.split("\n\n", 1)
     title = title.strip()
     rest = rest.strip()
     if not title or not rest:
-        return [text]
-    body_node: object = ExpandableBlockQuote(rest) if utf16_len(rest) > 400 else rest
-    return [Bold(title), "\n\n", body_node]
+        return _truncate_nodes(_parse_inline_markdown(text), max_len)
+    title_node = Bold(*_parse_inline_markdown(title))
+    rest_nodes = _parse_inline_markdown(rest)
+    rest_len = sum(utf16_len(_node_text(n)) for n in rest_nodes)
+    body_nodes: list[object] = (
+        [ExpandableBlockQuote(*rest_nodes)] if rest_len > 400 else rest_nodes
+    )
+    return _truncate_nodes([title_node, "\n\n", *body_nodes], max_len)
 
 
 def _build_text_node(
@@ -58,20 +129,28 @@ def _build_text_node(
     link = TextLink("Buka post asli", url=result.source_url) if result.source_url else None
     if text and link:
         footer = f"\n\nBuka post asli • {result.platform.value.upper()}"
-        text = truncate_utf16(text, limit - utf16_len(footer))
-        return Text(*_format_body_parts(text, expand_long_body=expand_long_body), "\n\n", link, " • ", platform_tag)
+        parts = _format_body_parts(
+            text,
+            expand_long_body=expand_long_body,
+            max_len=limit - utf16_len(footer),
+        )
+        return Text(*parts, "\n\n", link, " • ", platform_tag)
     if link:
         return Text(link, " • ", platform_tag)
     if text:
         footer = f"\n\n{result.platform.value.upper()}"
-        text = truncate_utf16(text, limit - utf16_len(footer))
-        return Text(*_format_body_parts(text, expand_long_body=expand_long_body), "\n\n", platform_tag)
+        parts = _format_body_parts(
+            text,
+            expand_long_body=expand_long_body,
+            max_len=limit - utf16_len(footer),
+        )
+        return Text(*parts, "\n\n", platform_tag)
     return None
 
 
 def caption_kwargs(result: MediaResult) -> dict[str, object]:
     """Caption text + a real Telegram TEXT_LINK entity to the original post."""
-    node = _build_text_node(result, body=build_caption(result), limit=TELEGRAM_CAPTION_LIMIT)
+    node = _build_text_node(result, body=result.caption, limit=TELEGRAM_CAPTION_LIMIT)
     return node.as_caption_kwargs() if node else {}  # type: ignore[return-value]
 
 

@@ -16,7 +16,13 @@ from sosmed.bot.messages import (
 )
 from sosmed.bot.progress import ProgressReporter, render_bar
 from sosmed.bot.queue import DownloadQueueManager
-from sosmed.bot.sender import build_caption, send_result
+from sosmed.bot.sender import (
+    TELEGRAM_CAPTION_LIMIT,
+    build_caption,
+    caption_kwargs,
+    send_result,
+    text_message_kwargs,
+)
 from sosmed.bot.storage import AllowedChatsStore
 from sosmed.media import MediaItem, MediaKind, MediaResult, Platform
 
@@ -248,6 +254,45 @@ def test_build_caption_truncates_and_handles_empty() -> None:
     assert len(caption) == 1000
     assert caption.endswith("…")
     assert build_caption(MediaResult(platform=Platform.X, via="test")) is None
+
+
+def test_caption_and_text_parse_inline_markdown_links_and_code() -> None:
+    result = MediaResult(
+        platform=Platform.REDDIT,
+        via="public-json",
+        source_url="https://rxddit.com/r/madeinrust/s/cZXHJHtfsj",
+        caption="ZapFast Plus\n\nFork of [crmne/zapfast](https://github.com/crmne/zapfast) with `egui` and **Rust**.",
+    )
+    cap = caption_kwargs(result)
+    assert cap["parse_mode"] is None
+    assert "[crmne/zapfast]" not in str(cap["caption"])
+    assert "`egui`" not in str(cap["caption"])
+    entities = cap["caption_entities"]
+    assert any(e.type == "text_link" and e.url == "https://github.com/crmne/zapfast" for e in entities)
+    assert any(e.type == "code" for e in entities)
+    assert any(e.type == "bold" for e in entities)
+    assert any(
+        e.type == "text_link" and e.url == "https://rxddit.com/r/madeinrust/s/cZXHJHtfsj"
+        for e in entities
+    )
+
+    msg = text_message_kwargs(result)
+    assert msg["parse_mode"] is None
+    assert "[crmne/zapfast]" not in str(msg["text"])
+    assert any(e.type == "text_link" and e.url == "https://github.com/crmne/zapfast" for e in msg["entities"])
+
+
+def test_caption_kwargs_truncates_after_parsing_inline_links() -> None:
+    long_link = "[crmne/zapfast](https://github.com/crmne/zapfast/" + ("a" * 300) + ")"
+    result = MediaResult(
+        platform=Platform.REDDIT,
+        via="public-json",
+        source_url="https://rxddit.com/r/madeinrust/s/1",
+        caption=("x" * 900) + f" {long_link} " + ("y" * 200),
+    )
+    cap = caption_kwargs(result)
+    assert len(str(cap["caption"])) <= TELEGRAM_CAPTION_LIMIT
+    assert any(e.type == "text_link" and e.url.startswith("https://github.com/crmne/zapfast/") for e in cap["caption_entities"])
 
 
 def test_sender_attaches_caption_and_link_entity(tmp_path: Path) -> None:
