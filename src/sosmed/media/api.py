@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from urllib.parse import urlsplit
 
 from .auth import CookieProvider
 from .cache import LinkCache, MediaCache
@@ -116,6 +117,10 @@ def detect_platform(url: str) -> Platform:
             if host.endswith(suffix):
                 return candidate
         raise UnsupportedPlatform(f"unsupported host: {host or url!r}")
+    if platform is Platform.YOUTUBE:
+        path = urlsplit(url).path.lower().rstrip("/")
+        if path == "/live" or path.startswith("/live/"):
+            raise UnsupportedPlatform("youtube live streams are not supported")
     return platform
 
 

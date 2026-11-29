@@ -54,6 +54,20 @@ def test_detect_platform_rejects_unknown_host() -> None:
         api.detect_platform("https://example.com/post/1")
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.youtube.com/live/da-WFG3W9ZI",
+        "https://m.youtube.com/live/da-WFG3W9ZI?si=abc",
+        "https://www.youtube.com/live",
+        "https://www.youtube.com/LIVE/da-WFG3W9ZI",
+    ],
+)
+def test_detect_platform_rejects_youtube_live(url: str) -> None:
+    with pytest.raises(UnsupportedPlatform):
+        api.detect_platform(url)
+
+
 class _FakeClient:
     bearer = None
 

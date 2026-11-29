@@ -48,6 +48,8 @@ def test_extract_links_handles_caption_and_none() -> None:
     assert extract_links(None) == []
     assert extract_links("tie") == []
     assert extract_links("https://fixupx.com/i/trending/2124531429962899551") == []
+    assert extract_links("https://www.youtube.com/live/da-WFG3W9ZI") == []
+    assert extract_links("https://m.youtube.com/live/da-WFG3W9ZI?si=abc") == []
 
 
 def test_extract_links_supports_mirror_domains() -> None:

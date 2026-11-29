@@ -213,6 +213,26 @@ def test_youtube_music_prefers_opus_audio(settings, provider) -> None:
     assert result.urls == ["https://yt/a.opus"]
 
 
+def test_youtube_skips_live_path(settings, provider) -> None:
+    ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/live/da-WFG3W9ZI", FakeClient())
+    assert asyncio.run(YouTubeResolver().resolve(ctx)) is None
+
+
+def test_youtube_rejects_live_stream_metadata(settings, provider) -> None:
+    client = FakeClient(
+        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
+        post={"youtubei/v1/player": {
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"title": "Live Stream", "isLive": True},
+            "streamingData": {},
+        }},
+    )
+    ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/watch?v=da-WFG3W9ZI", client)
+
+    with pytest.raises(ResolverFailed, match="live streams are not supported"):
+        asyncio.run(YouTubeResolver().resolve(ctx))
+
+
 def test_reddit_prefers_oauth_when_bearer_is_available(settings, provider) -> None:
     listing = [{"data": {"children": [{"data": {
         "url": "https://i.redd.it/pic.jpg", "is_video": False, "title": "Reddit title",

@@ -13,7 +13,7 @@ from .base import ResolveContext, Resolver, collect
 
 _INNERTUBE_API_KEY: str | None = None
 _API_KEY_RE = re.compile(r'"INNERTUBE_API_KEY":"([^"]+)"')
-_VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/|watch/|/v/)([\w-]{11})")
+_VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|embed/|watch/|/v/)([\w-]{11})")
 
 PLAYER_CLIENT = {
     "clientName": "ANDROID",
@@ -102,10 +102,12 @@ class YouTubeResolver(Resolver):
         if status != "OK":
             reason = data.get("playabilityStatus", {}).get("reason", "")
             raise AuthRequired("cookies", f"playabilityStatus={status}: {reason}")
+        details = data.get("videoDetails") or {}
+        if details.get("isLive"):
+            raise ResolverFailed(self.name, "live streams are not supported")
         streaming = data.get("streamingData", {})
         formats = [f for f in streaming.get("formats", []) if f.get("url")]
 
-        details = data.get("videoDetails") or {}
         title = details.get("title") or ""
         description = details.get("shortDescription") or ""
         caption = f"{title}\n\n{description[:400]}" if description else title
