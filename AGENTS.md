@@ -33,3 +33,4 @@ Async Python library + Telegram bot that downloads media from Facebook, YouTube,
 - `tests/conftest.py` provides network-free fakes (`FakeClient`, `FakeResponse`, `sjs_block`, `json_script`, `make_ctx`). Write resolver tests against these, never live sites.
 - pytest config: `pythonpath = ["src"]`, `testpaths = ["tests"]`.
 - Per-platform endpoint notes are in `docs/` (start at `docs/README.md`). Endpoint field names, GraphQL ids and tokens rot; when a resolver breaks, check the embedded payload shape before touching download logic.
+- Auto-commit locally (`git add` + `git commit`) after every logical change that has been tested (`uv run pytest -q` and `uv run ruff check src tests` passing).
