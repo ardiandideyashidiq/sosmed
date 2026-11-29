@@ -8,11 +8,11 @@ import time
 from typing import Any
 
 from aiogram.exceptions import TelegramAPIError
-from aiogram.utils.formatting import Bold, Code, Text, TextLink, as_list
 from loguru import logger
 
 from .config import BotConfig
 from .extract import platform_label
+from .messages import build_progress_error_message, build_progress_message
 
 
 def render_bar(done: int, total: int, width: int = 18) -> tuple[str, int | None]:
@@ -70,11 +70,7 @@ class ProgressReporter:
         self._last_percent = percent if percent is not None else -1
 
     async def start(self, label: str) -> None:
-        node = as_list(
-            Text("⬇️ ", Bold(label)),
-            Text(Code(f"[{'░' * 18}]"), " ", Bold("0%")),
-            sep="\n",
-        )
+        node = build_progress_message(label, "░" * 18, "0%")
         kwargs: dict[str, Any] = {"chat_id": self.chat_id, **node.as_kwargs()}
         if self.message_thread_id:
             kwargs["message_thread_id"] = self.message_thread_id
@@ -92,11 +88,7 @@ class ProgressReporter:
                 return
             self.mark_updated(percent, now)
             log_progress(url, bar, shown, done, total)
-            node = as_list(
-                Text("⬇️ ", Bold(platform_label(url)), " — ", TextLink("Buka link", url=url)),
-                Text(Code(f"[{bar}]"), " ", Bold(shown)),
-                sep="\n",
-            )
+            node = build_progress_message(platform_label(url), bar, shown, url=url)
             await self.bot.edit_message_text(
                 chat_id=self.chat_id,
                 message_id=self.message_id,
@@ -114,7 +106,7 @@ class ProgressReporter:
         if self.message_id is None:
             return
         try:
-            node = Text("❌ ", reason[:500])
+            node = build_progress_error_message(reason)
             await self.bot.edit_message_text(
                 chat_id=self.chat_id, message_id=self.message_id, **node.as_kwargs()
             )

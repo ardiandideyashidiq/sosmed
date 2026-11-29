@@ -7,14 +7,19 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.types import FSInputFile
-from aiogram.utils.formatting import Bold, Italic, Text, TextLink
+from aiogram.types import FSInputFile, LinkPreviewOptions
+from aiogram.utils.formatting import Bold, ExpandableBlockQuote, Italic, Text, TextLink
 from aiogram.utils.media_group import MediaGroupBuilder
 from loguru import logger
 
 from sosmed import MediaKind, MediaResult
 
-from .messages import build_oversized_item_message
+from .messages import (
+    build_media_group_fallback_caption,
+    build_oversized_item_message,
+    truncate_utf16,
+    utf16_len,
+)
 
 CAPTION_LIMIT = 1000  # Max body length returned by build_caption()
 TELEGRAM_CAPTION_LIMIT = 1024  # Telegram Bot API limit in UTF-16 code units
@@ -22,40 +27,45 @@ TELEGRAM_MESSAGE_LIMIT = 4096  # Telegram Bot API text message limit in UTF-16 c
 UPLOAD_CHUNK_SIZE = 512 * 1024  # 8x aiogram's 64 KB default; fewer aiofiles round-trips
 
 
-def _utf16_len(text: str) -> int:
-    return len(text.encode("utf-16-le")) // 2
-
-
-def _truncate_utf16(text: str, limit: int) -> str:
-    if _utf16_len(text) <= limit:
-        return text
-    trimmed = text[:limit]
-    while trimmed and _utf16_len(trimmed) > limit - 1:
-        trimmed = trimmed[:-1]
-    return trimmed + "…"
-
-
 def build_caption(result: MediaResult) -> str | None:
     text = (result.caption or "").strip()
     if not text:
         return None
-    return _truncate_utf16(text, CAPTION_LIMIT)
+    return truncate_utf16(text, CAPTION_LIMIT)
 
 
-def _build_text_node(result: MediaResult, *, body: str | None, limit: int) -> Text | None:
+def _format_body_parts(text: str, *, expand_long_body: bool) -> list[object]:
+    if not expand_long_body or "\n\n" not in text:
+        return [text]
+    title, rest = text.split("\n\n", 1)
+    title = title.strip()
+    rest = rest.strip()
+    if not title or not rest:
+        return [text]
+    body_node: object = ExpandableBlockQuote(rest) if utf16_len(rest) > 400 else rest
+    return [Bold(title), "\n\n", body_node]
+
+
+def _build_text_node(
+    result: MediaResult,
+    *,
+    body: str | None,
+    limit: int,
+    expand_long_body: bool = False,
+) -> Text | None:
     text = (body or "").strip()
     platform_tag = Italic(result.platform.value.upper())
     link = TextLink("Buka post asli", url=result.source_url) if result.source_url else None
     if text and link:
         footer = f"\n\nBuka post asli • {result.platform.value.upper()}"
-        text = _truncate_utf16(text, limit - _utf16_len(footer))
-        return Text(text, "\n\n", link, " • ", platform_tag)
+        text = truncate_utf16(text, limit - utf16_len(footer))
+        return Text(*_format_body_parts(text, expand_long_body=expand_long_body), "\n\n", link, " • ", platform_tag)
     if link:
         return Text(link, " • ", platform_tag)
     if text:
         footer = f"\n\n{result.platform.value.upper()}"
-        text = _truncate_utf16(text, limit - _utf16_len(footer))
-        return Text(text, "\n\n", platform_tag)
+        text = truncate_utf16(text, limit - utf16_len(footer))
+        return Text(*_format_body_parts(text, expand_long_body=expand_long_body), "\n\n", platform_tag)
     return None
 
 
@@ -70,8 +80,17 @@ def text_message_kwargs(result: MediaResult) -> dict[str, object]:
     text = (result.caption or "").strip()
     if not text:
         return {}
-    node = _build_text_node(result, body=text, limit=TELEGRAM_MESSAGE_LIMIT)
-    return node.as_kwargs() if node else {}  # type: ignore[return-value]
+    node = _build_text_node(
+        result,
+        body=text,
+        limit=TELEGRAM_MESSAGE_LIMIT,
+        expand_long_body=True,
+    )
+    if not node:
+        return {}
+    kwargs: dict[str, object] = node.as_kwargs()  # type: ignore[assignment]
+    kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
+    return kwargs
 
 
 async def _with_retry_after(call: Callable[[], Awaitable[Any]], retries: int = 2) -> Any:
@@ -149,7 +168,9 @@ async def send_result(
         chunk = sendable[offset : offset + 10]
         first = offset == 0
         fallback_cap = (
-            Text("📦 ", Bold(result.platform.value.upper()), f": {len(sendable)} file").as_caption_kwargs()
+            build_media_group_fallback_caption(
+                result.platform.value.upper(), len(sendable)
+            ).as_caption_kwargs()
             if first and not cap
             else {}
         )

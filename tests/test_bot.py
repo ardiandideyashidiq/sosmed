@@ -331,6 +331,40 @@ def test_sender_sends_text_only_post() -> None:
         and getattr(entity, "url", None) == "https://rxddit.com/r/ArtCraftAI/s/PTwvH5PUtY"
         for entity in entities
     )
+    assert getattr(seen.get("link_preview_options"), "is_disabled", False) is True
+
+
+def test_sender_formats_long_text_only_post_with_bold_title_and_expandable_quote() -> None:
+    long_body = "Ini isi paragraf panjang. " * 25
+    result = MediaResult(
+        platform=Platform.REDDIT,
+        via="public-json",
+        source_url="https://www.reddit.com/r/ArtCraftAI/s/PTwvH5PUtY",
+        caption=f"Judul Panjang\n\n{long_body}",
+    )
+    seen: dict[str, object] = {}
+
+    class FakeBot:
+        async def send_message(self, **kwargs):
+            seen.update(kwargs)
+
+    sent, skipped = asyncio.run(send_result(FakeBot(), -1, result, 50 * 1024 * 1024))
+
+    assert (sent, skipped) == (1, 0)
+    entities = seen.get("entities") or []
+    assert any(getattr(e, "type", None) == "bold" for e in entities)
+    assert any(getattr(e, "type", None) == "expandable_blockquote" for e in entities)
+
+
+def test_single_link_error_summary_omits_queue_stats() -> None:
+    summary = build_batch_summary_message(
+        [JobOutcome(url="https://www.reddit.com/r/x/comments/1/", status="error", detail="HTTP 403")]
+    ).as_kwargs()
+    assert "Ringkasan Antrean Selesai" not in summary["text"]
+    assert "Total link" not in summary["text"]
+    assert "HTTP 403" in summary["text"]
+    assert any(e.type == "blockquote" for e in summary["entities"])
+    assert any(e.type == "text_link" for e in summary["entities"])
 
 
 def test_extract_links_from_message_captures_multiple_sites_and_text_links() -> None:
@@ -396,7 +430,8 @@ def test_queue_processes_ten_links_in_a_row_in_order(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
     assert processed == expected_urls
-    assert any("Ringkasan Antrean Selesai" in edit for edit in status_edits)
+    assert any("10/10 link berhasil" in edit for edit in status_edits)
+    assert not any("Ringkasan Antrean Selesai" in edit for edit in status_edits)
 
 
 def test_rich_text_messages_produce_entities_and_no_markdown_backticks() -> None:
