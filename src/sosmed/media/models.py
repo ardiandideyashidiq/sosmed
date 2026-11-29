@@ -90,4 +90,4 @@ class MediaResult:
     resolve_ms: float = 0.0
 
     def __bool__(self) -> bool:
-        return bool(self.items or self.urls)
+        return bool(self.items or self.urls or (self.caption and self.caption.strip()))

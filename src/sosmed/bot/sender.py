@@ -18,6 +18,7 @@ from .messages import build_oversized_item_message
 
 CAPTION_LIMIT = 1000  # Max body length returned by build_caption()
 TELEGRAM_CAPTION_LIMIT = 1024  # Telegram Bot API limit in UTF-16 code units
+TELEGRAM_MESSAGE_LIMIT = 4096  # Telegram Bot API text message limit in UTF-16 code units
 UPLOAD_CHUNK_SIZE = 512 * 1024  # 8x aiogram's 64 KB default; fewer aiofiles round-trips
 
 
@@ -41,24 +42,36 @@ def build_caption(result: MediaResult) -> str | None:
     return _truncate_utf16(text, CAPTION_LIMIT)
 
 
-def caption_kwargs(result: MediaResult) -> dict[str, object]:
-    """Caption text + a real Telegram TEXT_LINK entity to the original post."""
-    text = build_caption(result)
+def _build_text_node(result: MediaResult, *, body: str | None, limit: int) -> Text | None:
+    text = (body or "").strip()
     platform_tag = Italic(result.platform.value.upper())
     link = TextLink("Buka post asli", url=result.source_url) if result.source_url else None
     if text and link:
         footer = f"\n\nBuka post asli • {result.platform.value.upper()}"
-        text = _truncate_utf16(text, TELEGRAM_CAPTION_LIMIT - _utf16_len(footer))
-        node = Text(text, "\n\n", link, " • ", platform_tag)
-    elif link:
-        node = Text(link, " • ", platform_tag)
-    elif text:
+        text = _truncate_utf16(text, limit - _utf16_len(footer))
+        return Text(text, "\n\n", link, " • ", platform_tag)
+    if link:
+        return Text(link, " • ", platform_tag)
+    if text:
         footer = f"\n\n{result.platform.value.upper()}"
-        text = _truncate_utf16(text, TELEGRAM_CAPTION_LIMIT - _utf16_len(footer))
-        node = Text(text, "\n\n", platform_tag)
-    else:
+        text = _truncate_utf16(text, limit - _utf16_len(footer))
+        return Text(text, "\n\n", platform_tag)
+    return None
+
+
+def caption_kwargs(result: MediaResult) -> dict[str, object]:
+    """Caption text + a real Telegram TEXT_LINK entity to the original post."""
+    node = _build_text_node(result, body=build_caption(result), limit=TELEGRAM_CAPTION_LIMIT)
+    return node.as_caption_kwargs() if node else {}  # type: ignore[return-value]
+
+
+def text_message_kwargs(result: MediaResult) -> dict[str, object]:
+    """Text message payload + TEXT_LINK entity for text-only posts."""
+    text = (result.caption or "").strip()
+    if not text:
         return {}
-    return node.as_caption_kwargs()  # type: ignore[return-value]
+    node = _build_text_node(result, body=text, limit=TELEGRAM_MESSAGE_LIMIT)
+    return node.as_kwargs() if node else {}  # type: ignore[return-value]
 
 
 async def _with_retry_after(call: Callable[[], Awaitable[Any]], retries: int = 2) -> Any:
@@ -97,6 +110,12 @@ async def send_result(
         await bot.send_message(**base, **warning.as_kwargs())
 
     if not sendable:
+        if not skipped:
+            msg_kwargs = text_message_kwargs(result)
+            if msg_kwargs:
+                msg = await _with_retry_after(lambda: bot.send_message(**base, **msg_kwargs))
+                logger.info("sent text message_id={}", getattr(msg, "message_id", None))
+                return 1, 0
         return 0, len(skipped)
 
     cap = caption_kwargs(result)

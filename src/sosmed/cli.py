@@ -63,6 +63,9 @@ def _render(result) -> None:
         return
 
     if not result.items:
+        if result.caption:
+            console.print(Panel(result.caption, title="[bold]text[/]", border_style="blue"))
+            return
         console.print("[yellow]no media found[/]")
         return
 

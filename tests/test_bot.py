@@ -307,6 +307,32 @@ def test_sender_skips_files_over_limit(tmp_path: Path) -> None:
     assert "terlalu besar" in messages[0]
 
 
+def test_sender_sends_text_only_post() -> None:
+    result = MediaResult(
+        platform=Platform.REDDIT,
+        via="public-json",
+        source_url="https://rxddit.com/r/ArtCraftAI/s/PTwvH5PUtY",
+        caption="Judul post\n\nIsi tulisan saja.",
+    )
+    seen: dict[str, object] = {}
+
+    class FakeBot:
+        async def send_message(self, **kwargs):
+            seen.update(kwargs)
+
+    sent, skipped = asyncio.run(send_result(FakeBot(), -1, result, 50 * 1024 * 1024))
+
+    assert (sent, skipped) == (1, 0)
+    assert str(seen.get("text") or "").startswith("Judul post\n\nIsi tulisan saja.")
+    assert "Buka post asli" in str(seen.get("text") or "")
+    entities = seen.get("entities") or []
+    assert any(
+        getattr(entity, "type", None) == "text_link"
+        and getattr(entity, "url", None) == "https://rxddit.com/r/ArtCraftAI/s/PTwvH5PUtY"
+        for entity in entities
+    )
+
+
 def test_extract_links_from_message_captures_multiple_sites_and_text_links() -> None:
     msg = SimpleNamespace(
         text="Cek ini:\n1. https://x.com/NASA/status/1\n2. https://www.tiktok.com/@u/video/2\n3. lihat video",

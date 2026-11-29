@@ -74,12 +74,16 @@ class RedditResolver(Resolver):
                 resolved_url = await expand_shortlink(
                     ctx.client, url, headers={"User-Agent": UA}, stop_pattern=_COMMENTS_RE
                 )
-            else:
-                response = await ctx.client.get(
-                    url, headers={"User-Agent": UA}, follow=False, fast=True
-                )
-                resolved_url = response.headers.get("location") or str(response.url)
-            match = _COMMENTS_RE.search(resolved_url)
+                match = _COMMENTS_RE.search(resolved_url)
+            if not match:
+                try:
+                    response = await ctx.client.get(
+                        url, headers={"User-Agent": UA}, follow=False, fast=True
+                    )
+                    resolved_url = response.headers.get("location") or str(response.url)
+                    match = _COMMENTS_RE.search(resolved_url)
+                except FetchError:
+                    match = None
         if not match:
             return None
         post_id = match.group(1)
@@ -120,14 +124,22 @@ class RedditResolver(Resolver):
 
         post = data[0]["data"]["children"][0]["data"]
         urls = self._media_urls(post)
-        if not urls:
-            raise ResolverFailed(self.name, "no media in post")
         title = str(post.get("title") or "").strip()
         selftext = str(post.get("selftext") or "").strip()
+        via = "oauth" if used_oauth else "public-json"
+        if not urls:
+            text_body = f"{title}\n\n{selftext}" if (title and selftext) else (selftext or title)
+            if not text_body:
+                raise ResolverFailed(self.name, "no media in post")
+            return MediaResult(
+                platform=Platform.REDDIT,
+                via=via,
+                caption=text_body[:4000] or None,
+            )
         caption = f"{title}\n\n{selftext[:400]}" if selftext else title
         result = MediaResult(
             platform=Platform.REDDIT,
-            via="oauth" if used_oauth else "public-json",
+            via=via,
             caption=caption[:1000] or None,
         )
         entries = [

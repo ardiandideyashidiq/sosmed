@@ -7,7 +7,7 @@ import asyncio
 import pytest
 from conftest import FakeClient, FakeResponse, json_script, make_ctx, sjs_block
 
-from sosmed.media.errors import AuthRequired
+from sosmed.media.errors import AuthRequired, ResolverFailed
 from sosmed.media.resolvers.facebook import FacebookResolver
 from sosmed.media.resolvers.facebook_marketplace import FacebookMarketplaceResolver
 from sosmed.media.resolvers.instagram import InstagramResolver
@@ -252,6 +252,38 @@ def test_reddit_extracts_crosspost_video(settings, provider) -> None:
     assert result is not None
     assert result.urls == ["https://v.redd.it/abc/CMAF_720.mp4"]
     assert result.caption == "Crosspost cat"
+
+
+def test_reddit_returns_text_only_post(settings, provider) -> None:
+    listing = [{"data": {"children": [{"data": {
+        "is_self": True,
+        "title": "Prompt guide",
+        "selftext": "Isi tulisan panjang tanpa gambar.",
+        "url": "https://www.reddit.com/r/ArtCraftAI/comments/1y80egb/prompt_guide/",
+    }}]}}]
+    client = FakeClient(json={"old.reddit.com/comments/1y80egb": listing})
+    ctx = make_ctx(settings, provider, "reddit", "https://rxddit.com/r/ArtCraftAI/comments/1y80egb/", client)
+
+    result = asyncio.run(RedditResolver().resolve(ctx))
+
+    assert result is not None
+    assert bool(result) is True
+    assert result.items == []
+    assert result.urls == []
+    assert result.caption == "Prompt guide\n\nIsi tulisan panjang tanpa gambar."
+
+
+def test_reddit_raises_when_neither_media_nor_text(settings, provider) -> None:
+    listing = [{"data": {"children": [{"data": {
+        "title": "",
+        "selftext": "",
+        "url": "https://www.reddit.com/r/ArtCraftAI/comments/empty1/",
+    }}]}}]
+    client = FakeClient(json={"old.reddit.com/comments/empty1": listing})
+    ctx = make_ctx(settings, provider, "reddit", "https://www.reddit.com/r/ArtCraftAI/comments/empty1/", client)
+
+    with pytest.raises(ResolverFailed):
+        asyncio.run(RedditResolver().resolve(ctx))
 
 
 def test_x_syndication_media_details(settings, provider) -> None:
