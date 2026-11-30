@@ -342,6 +342,27 @@ def test_reddit_raises_when_neither_media_nor_text(settings, provider) -> None:
         asyncio.run(RedditResolver().resolve(ctx))
 
 
+def test_reddit_shortlink_redirect_without_trailing_slash(settings, provider) -> None:
+    listing = [{"data": {"children": [{"data": {
+        "is_self": True,
+        "title": "Shortlink title",
+        "selftext": "Shortlink body",
+        "url": "https://www.reddit.com/r/Android/comments/1y66e3w/shortlink_title/",
+    }}]}}]
+    client = FakeClient(
+        get={"redd.it/1y66e3w": FakeResponse(
+            url="https://www.reddit.com/comments/1y66e3w"
+        )},
+        json={"old.reddit.com/comments/1y66e3w": listing},
+    )
+    ctx = make_ctx(settings, provider, "reddit", "https://redd.it/1y66e3w", client)
+
+    result = asyncio.run(RedditResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.caption == "Shortlink title\n\nShortlink body"
+
+
 def test_x_syndication_media_details(settings, provider) -> None:
     client = FakeClient(json={"cdn.syndication.twimg.com": {
         "text": "X caption",

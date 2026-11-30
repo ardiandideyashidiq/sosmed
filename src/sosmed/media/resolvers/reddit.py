@@ -16,7 +16,7 @@ from ..transport import FetchError
 from .base import ResolveContext, Resolver, collect_many
 
 _RXDDIT_RE = re.compile(r"^(https?://)(?:www\.)?(?:rxddit|vxreddit)\.com/", re.IGNORECASE)
-_COMMENTS_RE = re.compile(r"/comments/([a-z0-9]+)/")
+_COMMENTS_RE = re.compile(r"/comments/([a-z0-9]+)(?:[/?#]|$)", re.IGNORECASE)
 _MEDIA_EXT_RE = re.compile(r"\.(jpg|jpeg|png|gif|mp4|webm)(\?|$)", re.IGNORECASE)
 
 UA = "python:sosmed:0.1 (by /u/anonymous)"
