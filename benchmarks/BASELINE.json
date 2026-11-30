@@ -1,0 +1,246 @@
+{
+  "metadata": {
+    "git_commit": "74db7a378579e5e50b9b35c3895688f7c9b62c5c",
+    "git_dirty": true,
+    "python_version": "3.15.2",
+    "platform": "Linux-7.3.4-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "timestamp_utc": "2026-11-30T10:21:34.047206+00:00",
+    "mode": "full",
+    "uvloop_version": "0.23.0"
+  },
+  "workloads": {
+    "bench_startup": {
+      "import_sosmed": {
+        "iterations": 5,
+        "median_ms": 25.392,
+        "p95_ms": 30.159,
+        "mean_ms": 24.995,
+        "min_ms": 19.366,
+        "max_ms": 30.445
+      },
+      "import_sosmed_media": {
+        "iterations": 5,
+        "median_ms": 272.874,
+        "p95_ms": 289.447,
+        "mean_ms": 274.117,
+        "min_ms": 260.274,
+        "max_ms": 293.244
+      },
+      "configure_empty_cookies": {
+        "iterations": 5,
+        "median_ms": 293.537,
+        "p95_ms": 301.712,
+        "mean_ms": 294.146,
+        "min_ms": 285.488,
+        "max_ms": 301.98
+      },
+      "configure_6_cookie_files": {
+        "iterations": 5,
+        "median_ms": 301.635,
+        "p95_ms": 310.363,
+        "mean_ms": 299.569,
+        "min_ms": 285.972,
+        "max_ms": 310.437
+      },
+      "cli_help": {
+        "iterations": 5,
+        "median_ms": 145.048,
+        "p95_ms": 152.529,
+        "mean_ms": 145.19,
+        "min_ms": 140.093,
+        "max_ms": 153.99
+      },
+      "cookie_preload_overhead_ms": 8.098
+    },
+    "bench_parsers": {
+      "extractors": {
+        "iter_json_scripts_fb": {
+          "iterations": 20,
+          "median_ms": 9.617,
+          "p95_ms": 9.696,
+          "mean_ms": 9.616,
+          "min_ms": 9.482,
+          "max_ms": 9.762,
+          "ops_per_sec": 103.99,
+          "payload_bytes": 4118937,
+          "mb_per_sec": 408.45
+        },
+        "find_blocks_fb": {
+          "iterations": 20,
+          "median_ms": 26.67,
+          "p95_ms": 26.942,
+          "mean_ms": 26.681,
+          "min_ms": 26.285,
+          "max_ms": 27.042,
+          "ops_per_sec": 37.48,
+          "payload_bytes": 4118937,
+          "mb_per_sec": 147.29
+        },
+        "embedded_query_data_ig": {
+          "iterations": 20,
+          "median_ms": 7.321,
+          "p95_ms": 7.408,
+          "mean_ms": 7.343,
+          "min_ms": 7.242,
+          "max_ms": 7.646,
+          "ops_per_sec": 136.19,
+          "payload_bytes": 1583489,
+          "mb_per_sec": 206.27
+        },
+        "balanced_object_tiktok_sigi": {
+          "iterations": 20,
+          "median_ms": 5.231,
+          "p95_ms": 6.105,
+          "mean_ms": 5.34,
+          "min_ms": 5.138,
+          "max_ms": 6.563,
+          "ops_per_sec": 187.25,
+          "payload_bytes": 1636602,
+          "mb_per_sec": 298.38
+        },
+        "balanced_object_yt_trailing_semicolon": {
+          "iterations": 20,
+          "median_ms": 2.366,
+          "p95_ms": 2.512,
+          "mean_ms": 2.39,
+          "min_ms": 2.312,
+          "max_ms": 2.52,
+          "ops_per_sec": 418.35,
+          "payload_bytes": 1484132,
+          "mb_per_sec": 598.09
+        }
+      },
+      "resolvers": {
+        "resolver_facebook": {
+          "iterations": 20,
+          "median_ms": 9.689,
+          "p95_ms": 9.762,
+          "mean_ms": 9.658,
+          "min_ms": 9.546,
+          "max_ms": 9.763,
+          "ops_per_sec": 103.54,
+          "payload_bytes": 4118937,
+          "mb_per_sec": 405.4
+        },
+        "resolver_instagram": {
+          "iterations": 20,
+          "median_ms": 1.852,
+          "p95_ms": 2.013,
+          "mean_ms": 1.885,
+          "min_ms": 1.824,
+          "max_ms": 2.05,
+          "ops_per_sec": 530.47,
+          "payload_bytes": 1583489,
+          "mb_per_sec": 815.33
+        },
+        "resolver_tiktok": {
+          "iterations": 20,
+          "median_ms": 5.481,
+          "p95_ms": 5.885,
+          "mean_ms": 5.634,
+          "min_ms": 5.403,
+          "max_ms": 6.994,
+          "ops_per_sec": 177.49,
+          "payload_bytes": 1636602,
+          "mb_per_sec": 284.75
+        },
+        "resolver_youtube": {
+          "iterations": 20,
+          "median_ms": 0.011,
+          "p95_ms": 0.038,
+          "mean_ms": 0.018,
+          "min_ms": 0.011,
+          "max_ms": 0.088,
+          "ops_per_sec": 56719.9,
+          "payload_bytes": 1484132,
+          "mb_per_sec": 126587.91
+        }
+      }
+    },
+    "bench_download_cache": {
+      "single_16mib": {
+        "payload_bytes": 16777216,
+        "iterations": 5,
+        "download_median_ms": 54.604,
+        "download_p95_ms": 56.561,
+        "download_mb_per_sec": 293.02,
+        "cache_put_median_ms": 0.22,
+        "cache_put_p95_ms": 0.282,
+        "cache_put_mb_per_sec": 72811.67,
+        "cache_get_median_ms": 0.055,
+        "cache_get_p95_ms": 0.079,
+        "cache_get_mb_per_sec": 288730.47
+      },
+      "carousel_8x1mib": {
+        "payload_bytes": 8388608,
+        "iterations": 5,
+        "download_median_ms": 43.26,
+        "download_p95_ms": 47.057,
+        "download_mb_per_sec": 184.93,
+        "cache_put_median_ms": 0.552,
+        "cache_put_p95_ms": 0.597,
+        "cache_put_mb_per_sec": 14489.0,
+        "cache_get_median_ms": 0.13,
+        "cache_get_p95_ms": 0.161,
+        "cache_get_mb_per_sec": 61365.7
+      }
+    },
+    "bench_bot_queue": {
+      "loop_runner": "uvloop",
+      "fetch_sleep_ms": 25.0,
+      "send_sleep_ms": 60.0,
+      "single_chat_8_links": {
+        "links": 8,
+        "iterations": 3,
+        "wall_median_ms": 697.97,
+        "wall_p95_ms": 699.253,
+        "links_per_sec": 11.46,
+        "bot_sends": 1,
+        "bot_edits": 16,
+        "bot_deletes": 0
+      },
+      "concurrent_4x4_chats": {
+        "links": 16,
+        "chats": 4,
+        "iterations": 3,
+        "wall_median_ms": 352.513,
+        "wall_p95_ms": 353.409,
+        "links_per_sec": 45.39,
+        "bot_sends": 4,
+        "bot_edits": 32,
+        "bot_deletes": 0
+      }
+    },
+    "bench_formatting": {
+      "caption_chars": 5737,
+      "queue_history_items": 19,
+      "caption_kwargs": {
+        "iterations": 500,
+        "median_ms": 0.759,
+        "p95_ms": 1.023,
+        "mean_ms": 0.793,
+        "min_ms": 0.732,
+        "max_ms": 1.413,
+        "ops_per_sec": 1260.72
+      },
+      "text_message_kwargs": {
+        "iterations": 500,
+        "median_ms": 2.956,
+        "p95_ms": 3.01,
+        "mean_ms": 2.962,
+        "min_ms": 2.909,
+        "max_ms": 3.401,
+        "ops_per_sec": 337.58
+      },
+      "build_queue_status_message": {
+        "iterations": 500,
+        "median_ms": 0.278,
+        "p95_ms": 0.293,
+        "mean_ms": 0.281,
+        "min_ms": 0.271,
+        "max_ms": 0.389,
+        "ops_per_sec": 3562.55
+      }
+    }
+  }
+}
