@@ -676,3 +676,64 @@ def test_sender_propagates_unrelated_bad_request(tmp_path: Path) -> None:
 
     with pytest.raises(TelegramBadRequest, match="wrong file identifier"):
         asyncio.run(send_result(FakeBot(), -100, result, 50 * 1024 * 1024, reply_to=777))
+
+
+def test_handle_links_skips_debug_log_for_non_link_messages(tmp_path: Path) -> None:
+    from loguru import logger
+
+    from sosmed.bot.handlers import handle_links
+    from sosmed.bot.queue import EnqueueResult
+
+    config = _config(tmp_path)
+    chats = AllowedChatsStore(config.allowed_chats_path)
+    enqueued_calls: list[list[str]] = []
+
+    class FakeQueue:
+        async def enqueue(self, bot, chat_id, links, **kwargs):
+            enqueued_calls.append(list(links))
+            return EnqueueResult(added=len(links), dropped=0, total_in_batch=len(links))
+
+    def _msg(text: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            from_user=SimpleNamespace(id=42, is_bot=False),
+            chat=SimpleNamespace(id=-100, type="supergroup"),
+            text=text,
+            caption=None,
+            entities=None,
+            caption_entities=None,
+            message_id=10,
+            message_thread_id=None,
+        )
+
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
+    try:
+        asyncio.run(handle_links(_msg("awokawok"), object(), config, chats, FakeQueue()))  # type: ignore[arg-type]
+        assert messages == []
+        assert enqueued_calls == []
+
+        asyncio.run(
+            handle_links(
+                _msg("lihat https://x.com/NASA/status/2041707173428748594"),
+                object(),  # type: ignore[arg-type]
+                config,
+                chats,
+                FakeQueue(),  # type: ignore[arg-type]
+            )
+        )
+        assert len(messages) == 1
+        assert "incoming text=" in messages[0]
+        assert enqueued_calls == [["https://x.com/NASA/status/2041707173428748594"]]
+    finally:
+        logger.remove(sink_id)
+
+
+def test_setup_logging_silences_aiogram_event_info_spam(tmp_path: Path) -> None:
+    import logging
+
+    from sosmed.media.config import Settings
+    from sosmed.media.logging import setup_logging
+
+    setup_logging(Settings(log_dir=tmp_path, verbose=True))
+    assert logging.getLogger("aiogram.event").level == logging.WARNING
+    assert logging.getLogger("aiogram.dispatcher").level <= logging.INFO

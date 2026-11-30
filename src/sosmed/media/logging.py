@@ -82,7 +82,7 @@ def setup_logging(settings: Settings | None = None) -> None:
     )
     stdlib_level = logging.DEBUG if settings.verbose else logging.INFO
     logging.basicConfig(handlers=[InterceptHandler()], level=stdlib_level, force=True)
-    for noisy in ("httpcore", "hpack", "httpx"):
+    for noisy in ("httpcore", "hpack", "httpx", "aiogram.event"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     logger.debug("logging configured", level=level, log_dir=str(settings.log_dir))
 

@@ -109,9 +109,9 @@ async def handle_links(
         return
 
     links = extract_links_from_message(message)
-    logger.debug("incoming text={!r} links={}", text[:300], links)
     if not links:
         return
+    logger.debug("incoming text={!r} links={}", text[:300], links)
 
     links = links[: config.max_links_per_message]
     thread_id = getattr(message, "message_thread_id", None)
