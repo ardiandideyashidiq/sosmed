@@ -104,12 +104,12 @@ async def handle_links(
     text = message.text or message.caption or ""
     if text.startswith("/"):
         return
-    if message.chat.type in {"group", "supergroup"} and not chats.allowed(message.chat.id, config):
-        logger.debug("ignoring unallowed {} chat_id={}", message.chat.type, message.chat.id)
-        return
 
     links = extract_links_from_message(message)
     if not links:
+        return
+    if message.chat.type in {"group", "supergroup"} and not chats.allowed(message.chat.id, config):
+        logger.debug("ignoring unallowed {} chat_id={}", message.chat.type, message.chat.id)
         return
     logger.debug("incoming text={!r} links={}", text[:300], links)
 

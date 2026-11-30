@@ -693,10 +693,10 @@ def test_handle_links_skips_debug_log_for_non_link_messages(tmp_path: Path) -> N
             enqueued_calls.append(list(links))
             return EnqueueResult(added=len(links), dropped=0, total_in_batch=len(links))
 
-    def _msg(text: str) -> SimpleNamespace:
+    def _msg(text: str, *, chat_id: int = -100) -> SimpleNamespace:
         return SimpleNamespace(
             from_user=SimpleNamespace(id=42, is_bot=False),
-            chat=SimpleNamespace(id=-100, type="supergroup"),
+            chat=SimpleNamespace(id=chat_id, type="supergroup"),
             text=text,
             caption=None,
             entities=None,
@@ -709,9 +709,26 @@ def test_handle_links_skips_debug_log_for_non_link_messages(tmp_path: Path) -> N
     sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
     try:
         asyncio.run(handle_links(_msg("awokawok"), object(), config, chats, FakeQueue()))  # type: ignore[arg-type]
+        asyncio.run(
+            handle_links(_msg("bukan link di grup lain", chat_id=-999), object(), config, chats, FakeQueue())  # type: ignore[arg-type]
+        )
         assert messages == []
         assert enqueued_calls == []
 
+        asyncio.run(
+            handle_links(
+                _msg("lihat https://x.com/NASA/status/2041707173428748594", chat_id=-999),
+                object(),  # type: ignore[arg-type]
+                config,
+                chats,
+                FakeQueue(),  # type: ignore[arg-type]
+            )
+        )
+        assert len(messages) == 1
+        assert "ignoring unallowed" in messages[0]
+        assert enqueued_calls == []
+
+        messages.clear()
         asyncio.run(
             handle_links(
                 _msg("lihat https://x.com/NASA/status/2041707173428748594"),
@@ -730,10 +747,74 @@ def test_handle_links_skips_debug_log_for_non_link_messages(tmp_path: Path) -> N
 
 def test_setup_logging_silences_aiogram_event_info_spam(tmp_path: Path) -> None:
     import logging
+    from unittest.mock import AsyncMock
 
+    from aiogram import Bot
+    from aiogram.types import Chat, Message, Update, User
+    from loguru import logger
+
+    from sosmed.bot.handlers import router
+    from sosmed.bot.main import build_dispatcher
     from sosmed.media.config import Settings
     from sosmed.media.logging import setup_logging
 
     setup_logging(Settings(log_dir=tmp_path, verbose=True))
     assert logging.getLogger("aiogram.event").level == logging.WARNING
     assert logging.getLogger("aiogram.dispatcher").level <= logging.INFO
+
+    records: list[tuple[str, str]] = []
+    sink_id = logger.add(
+        lambda m: records.append((m.record["level"].name, m.record["message"])),
+        level="DEBUG",
+    )
+    prev_parent = router._parent_router
+    try:
+        router._parent_router = None
+        config = _config(tmp_path)
+        chats = AllowedChatsStore(config.allowed_chats_path)
+        queue = SimpleNamespace(enqueue=AsyncMock())
+        dp = build_dispatcher(config, chats, queue)  # type: ignore[arg-type]
+        bot = Bot(token="123:ABC")
+
+        async def _feed() -> None:
+            try:
+                await dp.feed_update(
+                    bot,
+                    Update(
+                        update_id=1,
+                        message=Message(
+                            message_id=10,
+                            date=0,
+                            chat=Chat(id=-100, type="supergroup"),
+                            from_user=User(id=42, is_bot=False, first_name="U"),
+                            text="awokawok",
+                        ),
+                    ),
+                )
+                await dp.feed_update(
+                    bot,
+                    Update(
+                        update_id=2,
+                        message=Message(
+                            message_id=11,
+                            date=0,
+                            chat=Chat(id=-100, type="supergroup"),
+                            from_user=User(id=42, is_bot=False, first_name="U"),
+                        ),
+                    ),
+                )
+            finally:
+                await bot.session.close()
+
+        asyncio.run(_feed())
+        logging.getLogger("aiogram.event").warning("real warning")
+        logging.getLogger("aiogram.dispatcher").info("Start polling")
+
+        msgs = [msg for _, msg in records]
+        assert not any("incoming text=" in m for m in msgs)
+        assert not any("Update id=" in m for m in msgs)
+        assert ("WARNING", "real warning") in records
+        assert ("INFO", "Start polling") in records
+    finally:
+        router._parent_router = prev_parent
+        logger.remove(sink_id)
