@@ -295,6 +295,37 @@ def test_caption_kwargs_truncates_after_parsing_inline_links() -> None:
     assert any(e.type == "text_link" and e.url.startswith("https://github.com/crmne/zapfast/") for e in cap["caption_entities"])
 
 
+def test_inline_markdown_skips_non_public_text_link_urls() -> None:
+    result = MediaResult(
+        platform=Platform.REDDIT,
+        via="reddit-json",
+        source_url="https://www.reddit.com/r/google_antigravity/s/NuySuKrBCr",
+        caption=(
+            "Title\n\n"
+            "Open [http://localhost:3000/](http://localhost:3000/) or "
+            "[dev server](http://localhost:3000/app), "
+            "[loopback](http://127.0.0.1:8080/api), "
+            "[lan](http://192.168.1.10/), "
+            "[v6](http://[::1]:3000/), "
+            "[intranet](http://myserver/path), "
+            "or [docs](https://example.com/docs)."
+        ),
+    )
+    msg = text_message_kwargs(result)
+    text = str(msg["text"])
+    assert "http://localhost:3000/ or dev server (http://localhost:3000/app)" in text
+    assert "loopback (http://127.0.0.1:8080/api)" in text
+    assert "lan (http://192.168.1.10/)" in text
+    assert "v6 (http://[::1]:3000/)" in text
+    assert "intranet (http://myserver/path)" in text
+
+    text_link_urls = [e.url for e in msg["entities"] if e.type == "text_link"]
+    assert text_link_urls == [
+        "https://example.com/docs",
+        "https://www.reddit.com/r/google_antigravity/s/NuySuKrBCr",
+    ]
+
+
 def test_sender_attaches_caption_and_link_entity(tmp_path: Path) -> None:
     media = tmp_path / "pic.jpg"
     media.write_bytes(b"x" * 10)

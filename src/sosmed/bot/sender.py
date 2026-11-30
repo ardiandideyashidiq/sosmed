@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import FSInputFile, LinkPreviewOptions, ReplyParameters
@@ -49,6 +51,31 @@ _INLINE_MD_RE = re.compile(
 )
 
 
+_INVALID_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".arpa")
+
+
+def _is_valid_telegram_url(url: str) -> bool:
+    """Return True if Telegram Bot API accepts ``url`` in a text_link entity."""
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith(_INVALID_HOST_SUFFIXES):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    if "." not in host or ".." in host:
+        return False
+    tld = host.rsplit(".", 1)[-1]
+    return len(tld) >= 2 and not tld.isdigit()
+
+
 def _parse_inline_markdown(text: str) -> list[object]:
     """Convert inline Markdown links, code spans, and bold into aiogram Text nodes."""
     parts: list[object] = []
@@ -58,7 +85,14 @@ def _parse_inline_markdown(text: str) -> list[object]:
             parts.append(text[pos : match.start()])
         label, url, code_span, bold_span = match.groups()
         if label is not None and url is not None:
-            parts.append(TextLink(label, url=url) if label.strip() else match.group(0))
+            if not label.strip():
+                parts.append(match.group(0))
+            elif _is_valid_telegram_url(url):
+                parts.append(TextLink(label, url=url))
+            elif label.strip().rstrip("/") == url.rstrip("/"):
+                parts.append(label)
+            else:
+                parts.append(f"{label} ({url})")
         elif code_span is not None:
             parts.append(Code(code_span))
         elif bold_span is not None:
@@ -126,7 +160,11 @@ def _build_text_node(
 ) -> Text | None:
     text = (body or "").strip()
     platform_tag = Italic(result.platform.value.upper())
-    link = TextLink("Buka post asli", url=result.source_url) if result.source_url else None
+    link = (
+        TextLink("Buka post asli", url=result.source_url)
+        if result.source_url and _is_valid_telegram_url(result.source_url)
+        else None
+    )
     if text and link:
         footer = f"\n\nBuka post asli • {result.platform.value.upper()}"
         parts = _format_body_parts(
