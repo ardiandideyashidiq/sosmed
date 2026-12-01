@@ -527,9 +527,11 @@ def test_reddit_shortlink_redirect_without_trailing_slash(settings, provider) ->
 def test_reddit_falls_back_to_vxreddit_when_json_endpoints_fail(settings, provider) -> None:
     from sosmed.media.errors import FetchError
 
+    long_desc = "x" * 600
     vx_html = (
         '<html><head>'
         '<meta property="og:title" content="lmao" />'
+        f'<meta property="og:description" content="{long_desc}" />'
         '<meta property="og:image" content="https://i.redd.it/zk7jkfaskt4i1.png" />'
         '</head></html>'
     )
@@ -552,7 +554,7 @@ def test_reddit_falls_back_to_vxreddit_when_json_endpoints_fail(settings, provid
     assert result is not None
     assert result.via == "vxreddit"
     assert result.urls == ["https://i.redd.it/zk7jkfaskt4i1.png"]
-    assert result.caption == "lmao"
+    assert result.caption == f"lmao\n\n{long_desc}"
 
 
 def test_x_syndication_media_details(settings, provider) -> None:

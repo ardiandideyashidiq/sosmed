@@ -145,11 +145,11 @@ class RedditResolver(Resolver):
                 via=via,
                 caption=text_body[:4000] or None,
             )
-        caption = f"{title}\n\n{selftext[:400]}" if selftext else title
+        caption = f"{title}\n\n{selftext}" if selftext else title
         result = MediaResult(
             platform=Platform.REDDIT,
             via=via,
-            caption=caption[:1000] or None,
+            caption=caption[:4000] or None,
         )
         entries = [
             (
@@ -180,7 +180,7 @@ class RedditResolver(Resolver):
 
         title = og.get("og:title", "")
         desc = og.get("og:description", "")
-        caption = f"{title}\n\n{desc[:400]}" if (title and desc) else (title or desc[:400])
+        caption = f"{title}\n\n{desc}" if (title and desc) else (title or desc)
 
         video_url = og.get("og:video") or og.get("og:video:url") or ""
         image_url = og.get("og:image") or ""
@@ -196,13 +196,13 @@ class RedditResolver(Resolver):
             return MediaResult(
                 platform=Platform.REDDIT,
                 via="vxreddit",
-                caption=caption[:1000] or None,
+                caption=caption[:4000] or None,
             )
 
         result = MediaResult(
             platform=Platform.REDDIT,
             via="vxreddit",
-            caption=caption[:1000] or None,
+            caption=caption[:4000] or None,
         )
         await collect_many(ctx, result, entries, referer="https://www.reddit.com/")
         return result
