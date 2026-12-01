@@ -1,384 +1,271 @@
-"""YouTube resolver — InnerTube player API with persisted API key and httpx HTTP/2."""
+"""YouTube resolver — yt-dlp engine with proxy, cookie vault, and timeout support."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
+import shutil
+import tempfile
+import threading
 from pathlib import Path
+from typing import Any
 
-from ..errors import AuthRequired, ResolverFailed
+import yt_dlp
+from yt_dlp.utils import DownloadError
+
+from ..errors import AuthRequired, FetchError, ResolverFailed
 from ..models import AuthTier, MediaItem, MediaKind, MediaResult, Platform
-from ..transport import FetchError, host_of
-from .base import ResolveContext, Resolver, collect
+from ..transport import host_of
+from .base import ResolveContext, Resolver, _mime_for
 
-_INNERTUBE_API_KEY: str | None = None
-_API_KEY_RE = re.compile(r'"INNERTUBE_API_KEY":"([^"]+)"')
 _VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|embed/|watch/|/v/)([\w-]{11})")
-
-_PLAYER_CLIENTS: tuple[tuple[str, dict], ...] = (
-    (
-        "3",
-        {
-            "clientName": "ANDROID",
-            "clientVersion": "21.26.364",
-            "androidSdkVersion": 30,
-            "userAgent": "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
-            "osName": "Android",
-            "osVersion": "11",
-            "hl": "en",
-        },
-    ),
-    (
-        "92",
-        {
-            "clientName": "IOS_PRODUCER",
-            "clientVersion": "0.147.945",
-            "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
-            "userAgent": (
-                "com.google.ios.youtubeproducer/0.147.945 "
-                "(iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-            ),
-            "osName": "iPhone",
-            "osVersion": "18.3.2.22D82",
-            "hl": "en",
-        },
-    ),
-    (
-        "5",
-        {
-            "clientName": "IOS",
-            "clientVersion": "21.26.4",
-            "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
-            "userAgent": (
-                "com.google.ios.youtube/21.26.4 "
-                "(iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-            ),
-            "osName": "iPhone",
-            "osVersion": "18.3.2.22D82",
-            "hl": "en",
-        },
-    ),
+_AUTH_ERROR_MARKERS = (
+    "sign in",
+    "cookies",
+    "not a bot",
+    "confirm you",
+    "age-restricted",
+    "confirm your age",
+    "inappropriate for some users",
+    "members-only",
+    "private video",
+    "login",
+)
+_VIDEO_FORMAT = (
+    "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"
+    "bv*[ext=mp4]+ba[ext=m4a]/"
+    "bv*+ba/b[ext=mp4]/b"
 )
 
-PLAYER_CLIENT = _PLAYER_CLIENTS[0][1]
+
+class _YtdlpLogger:
+    """Route yt-dlp messages into sosmed's Loguru logger."""
+
+    def __init__(self, log: Any) -> None:
+        self._log = log
+
+    def debug(self, msg: str) -> None:
+        if msg.startswith("[debug] "):
+            self._log.trace("yt-dlp: {}", msg[8:])
+        else:
+            self._log.debug("yt-dlp: {}", msg)
+
+    def info(self, msg: str) -> None:
+        self._log.debug("yt-dlp: {}", msg)
+
+    def warning(self, msg: str) -> None:
+        self._log.warning("yt-dlp: {}", msg)
+
+    def error(self, msg: str) -> None:
+        self._log.error("yt-dlp: {}", msg)
 
 
-def _key_cache_path(cache_dir: Path) -> Path:
-    return cache_dir / "yt_innertube_key.txt"
+def _format_caption(info: dict[str, Any]) -> str | None:
+    title = (info.get("title") or "").strip()
+    description = (info.get("description") or "").strip()
+    if title and description:
+        return f"{title}\n\n{description[:400]}"
+    return title or (description[:400] if description else None)
 
 
-def _load_cached_key(ctx: ResolveContext) -> str | None:
-    global _INNERTUBE_API_KEY
-    if _INNERTUBE_API_KEY:
-        return _INNERTUBE_API_KEY
-    if not ctx.settings.cache_enabled:
+def _is_live(info: dict[str, Any]) -> bool:
+    return bool(info.get("is_live")) or info.get("live_status") in ("is_live", "is_upcoming")
+
+
+def _extract_urls(info: dict[str, Any]) -> list[str]:
+    requested = info.get("requested_formats")
+    if isinstance(requested, list):
+        urls = [str(f["url"]) for f in requested if isinstance(f, dict) and f.get("url")]
+        if urls:
+            return urls
+    direct = info.get("url")
+    return [str(direct)] if direct else []
+
+
+def _find_downloaded_file(info: dict[str, Any], work_dir: Path) -> Path | None:
+    for entry in info.get("requested_downloads") or ():
+        if isinstance(entry, dict) and entry.get("filepath"):
+            candidate = Path(entry["filepath"])
+            if candidate.is_file():
+                return candidate
+    if info.get("_filename"):
+        candidate = Path(info["_filename"])
+        if candidate.is_file():
+            return candidate
+    files = [
+        p
+        for p in work_dir.iterdir()
+        if p.is_file() and p.suffix not in (".part", ".ytdl", ".temp")
+    ]
+    if not files:
         return None
-    path = _key_cache_path(ctx.settings.cache_dir)
-    if path.is_file():
-        try:
-            key = path.read_text().strip()
-            if key:
-                _INNERTUBE_API_KEY = key
-                return key
-        except OSError:
-            pass
-    return None
-
-
-def _save_cached_key(ctx: ResolveContext, key: str) -> None:
-    global _INNERTUBE_API_KEY
-    _INNERTUBE_API_KEY = key
-    if not ctx.settings.cache_enabled:
-        return
-    path = _key_cache_path(ctx.settings.cache_dir)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(key)
-    except OSError:
-        pass
-
-
-def _pick_best_video(adaptive: list[dict]) -> dict | None:
-    videos = [f for f in adaptive if "video" in f.get("mimeType", "").lower()]
-    if not videos:
-        return None
-    return max(
-        videos,
-        key=lambda f: (
-            f.get("height") or 0,
-            "mp4" in f.get("mimeType", "").lower(),
-            "avc1" in f.get("mimeType", "").lower(),
-            f.get("bitrate") or 0,
-        ),
-    )
-
-
-def _pick_best_audio(adaptive: list[dict], *, prefer_mp4: bool) -> dict | None:
-    audios = [f for f in adaptive if "audio" in f.get("mimeType", "").lower()]
-    if not audios:
-        return None
-    preferred = "mp4" if prefer_mp4 else "opus"
-    pool = [f for f in audios if preferred in f.get("mimeType", "").lower()] or audios
-    return max(pool, key=lambda f: f.get("bitrate") or 0)
-
-
-def _pick_best_progressive(formats: list[dict]) -> dict:
-    return max(
-        formats,
-        key=lambda f: (
-            f.get("height") or 0,
-            f.get("bitrate") or 0,
-            f.get("itag") == 18,
-        ),
-    )
+    return max(files, key=lambda p: p.stat().st_size)
 
 
 class YouTubeResolver(Resolver):
-    name = "innertube-android"
+    name = "yt-dlp"
     platforms = frozenset({Platform.YOUTUBE})
     min_tier = AuthTier.NONE
 
-    async def _api_key(self, ctx: ResolveContext, *, force_refresh: bool = False) -> str:
-        if not force_refresh:
-            cached = _load_cached_key(ctx)
-            if cached:
-                return cached
-        response = await ctx.client.get(ctx.url, fast=True)
-        api_key = _API_KEY_RE.search(response.text)
-        if not api_key:
-            raise ResolverFailed(self.name, "INNERTUBE_API_KEY not found")
-        key = api_key.group(1)
-        _save_cached_key(ctx, key)
-        return key
-
-    async def _fetch_player(
-        self, ctx: ResolveContext, video_id: str, client_id: str, client_ctx: dict
-    ) -> dict:
-        global _INNERTUBE_API_KEY
-        key = await self._api_key(ctx)
-        payload = {"context": {"client": client_ctx}, "videoId": video_id}
-        headers = {
-            "User-Agent": client_ctx["userAgent"],
-            "X-YouTube-Client-Name": client_id,
-            "X-YouTube-Client-Version": client_ctx["clientVersion"],
-        }
-        try:
-            return await ctx.client.post_json(
-                f"https://www.youtube.com/youtubei/v1/player?key={key}",
-                payload,
-                headers=headers,
-                fast=True,
-            )
-        except FetchError:
-            _INNERTUBE_API_KEY = None
-            key = await self._api_key(ctx, force_refresh=True)
-            return await ctx.client.post_json(
-                f"https://www.youtube.com/youtubei/v1/player?key={key}",
-                payload,
-                headers=headers,
-                fast=True,
-            )
+    def __init__(self, ydl_factory: type[yt_dlp.YoutubeDL] | Any = yt_dlp.YoutubeDL) -> None:
+        self._ydl_factory = ydl_factory
 
     async def resolve(self, ctx: ResolveContext) -> MediaResult | None:
         match = _VIDEO_ID_RE.search(ctx.url)
         if not match:
             return None
         video_id = match.group(1)
-
-        data: dict | None = None
-        last_status = "UNKNOWN"
-        last_reason = ""
-        for client_id, client_ctx in _PLAYER_CLIENTS:
-            candidate = await self._fetch_player(ctx, video_id, client_id, client_ctx)
-            ps = candidate.get("playabilityStatus", {})
-            status = ps.get("status")
-            if status != "OK":
-                last_status = str(status or "UNKNOWN")
-                last_reason = ps.get("reason", "")
-                ctx.log.debug(
-                    "youtube client {} returned status={} ({})",
-                    client_ctx["clientName"],
-                    last_status,
-                    last_reason,
-                )
-                continue
-            streaming = candidate.get("streamingData", {})
-            has_urls = any(
-                f.get("url")
-                for f in (*streaming.get("formats", []), *streaming.get("adaptiveFormats", []))
-            )
-            if has_urls or (candidate.get("videoDetails") or {}).get("isLive"):
-                data = candidate
-                break
-            last_status = "NO_DIRECT_URLS"
-            last_reason = f"{client_ctx['clientName']} returned no direct stream URLs"
-
-        if data is None:
-            raise AuthRequired("cookies", f"playabilityStatus={last_status}: {last_reason}")
-        details = data.get("videoDetails") or {}
-        if details.get("isLive"):
-            raise ResolverFailed(self.name, "live streams are not supported")
-        streaming = data.get("streamingData", {})
-        formats = [f for f in streaming.get("formats", []) if f.get("url")]
-
-        title = details.get("title") or ""
-        description = details.get("shortDescription") or ""
-        caption = f"{title}\n\n{description[:400]}" if description else title
-        result = MediaResult(
-            platform=Platform.YOUTUBE, via=self.name, caption=caption.strip() or None
-        )
-        adaptive = [f for f in streaming.get("adaptiveFormats", []) if f.get("url")]
         want_audio = ctx.request.want == "audio" or host_of(ctx.url) == "music.youtube.com"
-        if want_audio:
-            audio_res = await self._resolve_audio(ctx, result, adaptive, formats, video_id)
-            if audio_res is not None:
-                return audio_res
+        dry_run = ctx.request.dry_run
+        max_bytes = ctx.settings.max_bytes
+        proxy_url = getattr(ctx.client, "proxy_url", None)
+        jar = ctx.cookies.load(Platform.YOUTUBE)
+        loop = asyncio.get_running_loop()
+        on_progress = ctx.request.on_progress
+        cancel_event = threading.Event()
+        overall_timeout = (
+            max(ctx.settings.timeout, 30) if dry_run else max(ctx.settings.timeout * 15, 600)
+        )
 
-        video = _pick_best_video(adaptive)
-        audio = _pick_best_audio(adaptive, prefer_mp4=True)
-        if video and audio:
-            result.warnings.append("adaptive DASH: merged with ffmpeg")
-            if ctx.request.dry_run:
-                result.urls.extend([video["url"], audio["url"]])
-                return result
+        def _progress_hook(d: dict[str, Any]) -> None:
+            if cancel_event.is_set():
+                raise FetchError("youtube download timed out")
+            if d.get("status") != "downloading":
+                return
+            total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            done = int(d.get("downloaded_bytes") or 0)
+            if done > max_bytes or (total and total > max_bytes):
+                raise FetchError(f"refusing to write more than {max_bytes} bytes")
+            if on_progress is not None:
+                url_hint = str((d.get("info_dict") or {}).get("url") or ctx.url)
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(on_progress, url_hint, done, total)
 
-            vpath, apath = await asyncio.gather(
-                ctx.client.download(
-                    video["url"],
-                    ctx.out_dir / f"youtube_{video_id}.video.mp4",
-                    referer="https://www.youtube.com/",
-                ),
-                ctx.client.download(
-                    audio["url"],
-                    ctx.out_dir / f"youtube_{video_id}.audio.m4a",
-                    referer="https://www.youtube.com/",
-                ),
-            )
-            merged = ctx.out_dir / f"youtube_{video_id}.mp4"
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "ffmpeg", "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
-                    "-c", "copy", str(merged),
+        def _postprocessor_hook(d: dict[str, Any]) -> None:
+            if cancel_event.is_set():
+                raise FetchError("youtube download timed out")
+
+        def _run() -> MediaResult:
+            with tempfile.TemporaryDirectory(prefix="sosmed-yt-") as tmp_str:
+                tmp_dir = Path(tmp_str)
+                work_dir = tmp_dir / "work"
+                work_dir.mkdir(parents=True, exist_ok=True)
+
+                opts: dict[str, Any] = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noprogress": True,
+                    "no_color": True,
+                    "noplaylist": True,
+                    "overwrites": True,
+                    "socket_timeout": float(max(ctx.settings.timeout, 30)),
+                    "retries": 5,
+                    "fragment_retries": 5,
+                    "extractor_retries": 3,
+                    "file_access_retries": 3,
+                    "concurrent_fragment_downloads": 4,
+                    "remote_components": ["ejs:github"],
+                    "logger": _YtdlpLogger(ctx.log),
+                    "outtmpl": str(work_dir / f"youtube_{video_id}.%(ext)s"),
+                    "progress_hooks": [_progress_hook],
+                    "postprocessor_hooks": [_postprocessor_hook],
+                }
+                if proxy_url:
+                    opts["proxy"] = proxy_url
+                if jar is not None:
+                    cookie_path = tmp_dir / "cookies.txt"
+                    jar.save(str(cookie_path), ignore_discard=True, ignore_expires=True)
+                    opts["cookiefile"] = str(cookie_path)
+
+                if want_audio:
+                    opts["format"] = "bestaudio/best"
+                    opts["postprocessors"] = [
+                        {
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": "opus",
+                            "preferredquality": "128",
+                        }
+                    ]
+                else:
+                    opts["format"] = _VIDEO_FORMAT
+                    opts["merge_output_format"] = "mp4"
+
+                def _reject_live(info_dict: dict[str, Any], *, incomplete: bool = False) -> None:
+                    if _is_live(info_dict):
+                        raise ResolverFailed(self.name, "live streams are not supported")
+
+                opts["match_filter"] = _reject_live
+
+                try:
+                    with self._ydl_factory(opts) as ydl:
+                        info = ydl.extract_info(ctx.url, download=not dry_run)
+                except (FetchError, ResolverFailed, AuthRequired):
+                    raise
+                except DownloadError as exc:
+                    msg = str(exc)
+                    lowered = msg.lower()
+                    if any(marker in lowered for marker in _AUTH_ERROR_MARKERS):
+                        raise AuthRequired("cookies", msg) from exc
+                    raise ResolverFailed(self.name, msg, exc) from exc
+                except Exception as exc:
+                    raise ResolverFailed(self.name, str(exc), exc) from exc
+
+                if not isinstance(info, dict):
+                    raise ResolverFailed(self.name, "yt-dlp returned no metadata")
+                if "entries" in info and isinstance(info["entries"], list) and info["entries"]:
+                    first_entry = next((e for e in info["entries"] if isinstance(e, dict)), None)
+                    if first_entry is not None:
+                        info = first_entry
+                if _is_live(info):
+                    raise ResolverFailed(self.name, "live streams are not supported")
+
+                caption = _format_caption(info)
+                urls = _extract_urls(info)
+                result = MediaResult(
+                    platform=Platform.YOUTUBE,
+                    via=self.name,
+                    caption=caption,
+                    urls=urls,
                 )
-                rc = await proc.wait()
-                if rc == 0 and merged.is_file():
-                    result.urls.append(video["url"])
-                    result.items.append(
-                        MediaItem(
-                            kind=MediaKind.VIDEO,
-                            path=merged,
-                            source_url=video["url"],
-                            mime="video/mp4",
-                            size=merged.stat().st_size,
-                        )
-                    )
+                if dry_run:
+                    if not result.urls:
+                        raise ResolverFailed(self.name, "no direct video/audio formats")
                     return result
-                if not formats:
-                    raise ResolverFailed(self.name, f"ffmpeg exited with {rc}")
-                ctx.log.warning("ffmpeg exited with {}, falling back to progressive format", rc)
-            except OSError as exc:
-                if not formats:
-                    raise ResolverFailed(self.name, "ffmpeg merge failed", exc) from exc
-                ctx.log.warning("ffmpeg merge failed ({}), falling back to progressive format", exc)
-            finally:
-                vpath.unlink(missing_ok=True)
-                apath.unlink(missing_ok=True)
 
-        if formats:
-            chosen = _pick_best_progressive(formats)
-            await collect(
-                ctx, result, chosen["url"], f"youtube_{video_id}.mp4", MediaKind.VIDEO,
-                referer="https://www.youtube.com/",
-            )
-            return result
+                downloaded = _find_downloaded_file(info, work_dir)
+                if downloaded is None:
+                    raise ResolverFailed(self.name, "yt-dlp produced no output file")
+                size = downloaded.stat().st_size
+                if size == 0:
+                    raise FetchError(f"empty response from {ctx.url}")
+                if size > max_bytes:
+                    raise FetchError(f"refusing to write more than {max_bytes} bytes")
 
-        raise ResolverFailed(self.name, "no direct video/audio formats")
+                ctx.out_dir.mkdir(parents=True, exist_ok=True)
+                dest = ctx.out_dir / f"youtube_{video_id}{downloaded.suffix}"
+                shutil.move(str(downloaded), str(dest))
 
-    async def _resolve_audio(
-        self,
-        ctx: ResolveContext,
-        result: MediaResult,
-        adaptive: list[dict],
-        formats: list[dict],
-        video_id: str,
-    ) -> MediaResult | None:
-        best = _pick_best_audio(adaptive, prefer_mp4=False)
-        if best is None and not formats:
-            return None
-
-        if ctx.request.dry_run:
-            chosen_url = best["url"] if best else formats[0]["url"]
-            result.urls.append(chosen_url)
-            return result
-
-        if best is not None:
-            is_opus = "opus" in best.get("mimeType", "").lower()
-            raw_ext = ".webm" if is_opus else ".m4a"
-            try:
-                raw_path = await ctx.client.download(
-                    best["url"],
-                    ctx.out_dir / f"youtube_{video_id}{raw_ext}",
-                    referer="https://www.youtube.com/",
-                )
-                final_path, mime = await self._to_opus_or_keep(
-                    raw_path, ctx.out_dir / f"youtube_{video_id}.opus", copy_only=is_opus
-                )
-                result.urls.append(best["url"])
+                kind = MediaKind.AUDIO if want_audio else MediaKind.VIDEO
+                mime = "audio/opus" if dest.suffix.lower() == ".opus" else _mime_for(dest, kind)
+                source_url = result.urls[0] if result.urls else ctx.url
+                if not result.urls:
+                    result.urls.append(source_url)
                 result.items.append(
                     MediaItem(
-                        kind=MediaKind.AUDIO,
-                        path=final_path,
-                        source_url=best["url"],
+                        kind=kind,
+                        path=dest,
+                        source_url=source_url,
                         mime=mime,
-                        size=final_path.stat().st_size,
+                        size=size,
                     )
                 )
                 return result
-            except FetchError as exc:
-                if not formats:
-                    raise
-                ctx.log.debug("adaptive audio failed ({}), falling back to progressive audio", exc)
 
-        prog = next((f for f in formats if f.get("itag") == 18), formats[0])
-        prog_path = await ctx.client.download(
-            prog["url"],
-            ctx.out_dir / f"youtube_{video_id}.tmp.mp4",
-            referer="https://www.youtube.com/",
-        )
-        final_path = prog_path
         try:
-            opus_path = ctx.out_dir / f"youtube_{video_id}.opus"
-            final_path, mime = await self._to_opus_or_keep(prog_path, opus_path, copy_only=False)
-        finally:
-            if prog_path.exists() and prog_path != final_path:
-                prog_path.unlink(missing_ok=True)
-        result.urls.append(prog["url"])
-        result.items.append(
-            MediaItem(
-                kind=MediaKind.AUDIO,
-                path=final_path,
-                source_url=prog["url"],
-                mime=mime,
-                size=final_path.stat().st_size,
-            )
-        )
-        return result
-
-    @staticmethod
-    async def _to_opus_or_keep(
-        src_path: Path, opus_path: Path, *, copy_only: bool
-    ) -> tuple[Path, str]:
-        codec_args = ["-c:a", "copy"] if copy_only else ["-c:a", "libopus", "-b:a", "128k"]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-y", "-loglevel", "error", "-i", str(src_path),
-                "-vn", *codec_args, str(opus_path),
-            )
-            if await proc.wait() == 0 and opus_path.is_file():
-                src_path.unlink(missing_ok=True)
-                return opus_path, "audio/opus"
-        except OSError:
-            pass
-        return src_path, ("audio/webm" if src_path.suffix == ".webm" else "audio/mp4")
+            return await asyncio.wait_for(asyncio.to_thread(_run), timeout=overall_timeout)
+        except TimeoutError as exc:
+            cancel_event.set()
+            raise ResolverFailed(
+                self.name, f"yt-dlp timed out after {overall_timeout}s", exc
+            ) from exc

@@ -20,6 +20,8 @@ RUN uv sync --frozen --no-dev --no-editable
 
 FROM python:3.15-slim-bookworm
 
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*

@@ -47,7 +47,6 @@ from sosmed.media.models import (
     MediaResult,
     Platform,
 )
-from sosmed.media.resolvers import youtube as youtube_resolver_mod
 from sosmed.media.resolvers.base import ResolveContext
 from sosmed.media.resolvers.facebook import FacebookResolver
 from sosmed.media.resolvers.instagram import InstagramResolver
@@ -649,10 +648,26 @@ def bench_parsers(
         )
 
         async def _run_resolvers() -> dict[str, Any]:
+            class _BenchYdl:
+                def __init__(self, opts: dict[str, Any]) -> None:
+                    self.opts = opts
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+                def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+                    return {
+                        "title": "Bench Video",
+                        "url": "https://cdn.example.com/yt.mp4",
+                    }
+
             fb_res_inst = FacebookResolver()
             ig_res_inst = InstagramResolver()
             tt_res_inst = TikTokResolver()
-            yt_res_inst = YouTubeResolver()
+            yt_res_inst = YouTubeResolver(ydl_factory=_BenchYdl)
 
             async def _bench_one(
                 coro_factory: Callable[[], Any],
@@ -671,34 +686,30 @@ def bench_parsers(
                 )
 
             def _yt_call() -> Any:
-                youtube_resolver_mod._INNERTUBE_API_KEY = None
                 return yt_res_inst.resolve(yt_ctx)
 
-            try:
-                return {
-                    "resolver_facebook": await _bench_one(
-                        lambda: fb_res_inst.resolve(fb_ctx),
-                        "https://cdn.example.com/fb_123456789.mp4",
-                        len(fb_bytes),
-                    ),
-                    "resolver_instagram": await _bench_one(
-                        lambda: ig_res_inst.resolve(ig_ctx),
-                        "https://cdn.example.com/ig_large.mp4",
-                        len(ig_bytes),
-                    ),
-                    "resolver_tiktok": await _bench_one(
-                        lambda: tt_res_inst.resolve(tt_ctx),
-                        "https://cdn.example.com/tt.mp4",
-                        tt_bytes_len,
-                    ),
-                    "resolver_youtube": await _bench_one(
-                        _yt_call,
-                        "https://cdn.example.com/yt.mp4",
-                        yt_bytes_len,
-                    ),
-                }
-            finally:
-                youtube_resolver_mod._INNERTUBE_API_KEY = None
+            return {
+                "resolver_facebook": await _bench_one(
+                    lambda: fb_res_inst.resolve(fb_ctx),
+                    "https://cdn.example.com/fb_123456789.mp4",
+                    len(fb_bytes),
+                ),
+                "resolver_instagram": await _bench_one(
+                    lambda: ig_res_inst.resolve(ig_ctx),
+                    "https://cdn.example.com/ig_large.mp4",
+                    len(ig_bytes),
+                ),
+                "resolver_tiktok": await _bench_one(
+                    lambda: tt_res_inst.resolve(tt_ctx),
+                    "https://cdn.example.com/tt.mp4",
+                    tt_bytes_len,
+                ),
+                "resolver_youtube": await _bench_one(
+                    _yt_call,
+                    "https://cdn.example.com/yt.mp4",
+                    yt_bytes_len,
+                ),
+            }
 
         resolvers = asyncio.run(_run_resolvers())
 

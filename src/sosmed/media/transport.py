@@ -191,6 +191,10 @@ class Client:
         await _ensure_proxy(self.settings)
         return self
 
+    @property
+    def proxy_url(self) -> str | None:
+        return _resolve_proxy_sync(self.settings)
+
     def _curl_session(self, timeout: int) -> AsyncSession:
         return _get_curl_session(
             self.settings.impersonate, timeout, _resolve_proxy_sync(self.settings)

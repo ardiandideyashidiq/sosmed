@@ -112,11 +112,21 @@ def _ws_encode(data: bytes, opcode: int = 0x2) -> bytes:
         hdr = struct.pack("!BBH", first, 0xFE, length)
     else:
         hdr = struct.pack("!BBQ", first, 0xFF, length)
-    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    if length:
+        key_bytes = (mask * ((length + 3) >> 2))[:length]
+        masked = (int.from_bytes(data, "big") ^ int.from_bytes(key_bytes, "big")).to_bytes(
+            length, "big"
+        )
+    else:
+        masked = b""
     return hdr + mask + masked
 
 
-async def _ws_recv(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bytes | None:
+async def _ws_recv(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    write_lock: asyncio.Lock | None = None,
+) -> bytes | None:
     """Read the next data payload from a WebSocket stream, handling control frames."""
     try:
         while True:
@@ -135,8 +145,14 @@ async def _ws_recv(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -
             if opcode == 0x8:  # close
                 return None
             if opcode == 0x9:  # ping -> pong
-                writer.write(_ws_encode(payload, opcode=0xA))
-                await writer.drain()
+                frame = _ws_encode(payload, opcode=0xA)
+                if write_lock is not None:
+                    async with write_lock:
+                        writer.write(frame)
+                        await writer.drain()
+                else:
+                    writer.write(frame)
+                    await writer.drain()
                 continue
             if opcode == 0xA:  # pong
                 continue
@@ -188,69 +204,79 @@ class WsProxyBridge:
         self, target_host: str, target_port: int
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         cfg = self.config
-        ws_reader, ws_writer = await asyncio.open_connection(
-            cfg.server,
-            cfg.port,
-            ssl=self._ssl_ctx,
-            server_hostname=cfg.sni if cfg.use_tls else None,
-        )
-        try:
-            key = base64.b64encode(os.urandom(16)).decode("ascii")
-            handshake = (
-                f"GET {cfg.path} HTTP/1.1\r\n"
-                f"Host: {cfg.host_header}\r\n"
-                f"Upgrade: websocket\r\n"
-                f"Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: {key}\r\n"
-                f"Sec-WebSocket-Version: 13\r\n\r\n"
-            ).encode("ascii")
-            ws_writer.write(handshake)
-            await ws_writer.drain()
-            resp = await ws_reader.readuntil(b"\r\n\r\n")
-            status_line = resp.splitlines()[0]
-            if b"101" not in status_line:
-                raise ConnectionError(f"websocket upgrade failed: {status_line!r}")
+        async with asyncio.timeout(15.0):
+            ws_reader, ws_writer = await asyncio.open_connection(
+                cfg.server,
+                cfg.port,
+                ssl=self._ssl_ctx,
+                server_hostname=cfg.sni if cfg.use_tls else None,
+            )
+            try:
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                handshake = (
+                    f"GET {cfg.path} HTTP/1.1\r\n"
+                    f"Host: {cfg.host_header}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+                ws_writer.write(handshake)
+                await ws_writer.drain()
+                resp = await ws_reader.readuntil(b"\r\n\r\n")
+                status_line = resp.splitlines()[0]
+                if b"101" not in status_line:
+                    raise ConnectionError(f"websocket upgrade failed: {status_line!r}")
 
-            ws_writer.write(_ws_encode(self._build_tunnel_header(target_host, target_port)))
-            await ws_writer.drain()
-            return ws_reader, ws_writer
-        except Exception:
-            ws_writer.close()
-            raise
+                ws_writer.write(_ws_encode(self._build_tunnel_header(target_host, target_port)))
+                await ws_writer.drain()
+                return ws_reader, ws_writer
+            except Exception:
+                ws_writer.close()
+                raise
 
     async def _handle_client(
         self, c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter
     ) -> None:
         ws_writer: asyncio.StreamWriter | None = None
         try:
-            head = await c_reader.readuntil(b"\r\n\r\n")
+            async with asyncio.timeout(10.0):
+                head = await c_reader.readuntil(b"\r\n\r\n")
             first_line = head.splitlines()[0].decode("ascii", "replace")
             parts = first_line.split(" ", 2)
             if len(parts) < 2 or parts[0].upper() != "CONNECT":
                 c_writer.write(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
                 await c_writer.drain()
                 return
-            host, _, port_s = parts[1].rpartition(":")
-            target_host = host.strip("[]")
-            target_port = int(port_s)
+            host, sep, port_s = parts[1].rpartition(":")
+            if sep:
+                target_host = host.strip("[]")
+                target_port = int(port_s)
+            else:
+                target_host = parts[1].strip("[]")
+                target_port = 443
 
             ws_reader, ws_writer = await self._open_tunnel(target_host, target_port)
             c_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await c_writer.drain()
+
+            ws_write_lock = asyncio.Lock()
 
             async def client_to_ws() -> None:
                 while True:
                     data = await c_reader.read(_CHUNK_SIZE)
                     if not data:
                         break
-                    ws_writer.write(_ws_encode(data))
-                    await ws_writer.drain()
+                    frame = _ws_encode(data)
+                    async with ws_write_lock:
+                        ws_writer.write(frame)
+                        await ws_writer.drain()
 
             async def ws_to_client() -> None:
                 need_vless_hdr = self.config.scheme == "vless"
                 hdr_buf = bytearray()
                 while True:
-                    data = await _ws_recv(ws_reader, ws_writer)
+                    data = await _ws_recv(ws_reader, ws_writer, ws_write_lock)
                     if data is None:
                         break
                     if need_vless_hdr:
@@ -270,10 +296,20 @@ class WsProxyBridge:
 
             t1 = asyncio.create_task(client_to_ws())
             t2 = asyncio.create_task(ws_to_client())
-            _, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-            for t in pending:
-                t.cancel()
-            await asyncio.gather(t1, t2, return_exceptions=True)
+            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            # If client half-closed cleanly (t1 done without error), let server->client (t2) finish,
+            # bounded by a 30s timeout so a stalled upstream doesn't leak forever.
+            if t1 in done and t1.exception() is None and t2 in pending:
+                try:
+                    async with asyncio.timeout(30.0):
+                        await t2
+                except TimeoutError:
+                    t2.cancel()
+                    await asyncio.gather(t2, return_exceptions=True)
+            else:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(t1, t2, return_exceptions=True)
         except Exception as exc:  # noqa: BLE001
             get_logger().debug("{} relay closed: {}", self.config.scheme, exc)
         finally:

@@ -202,7 +202,9 @@ async def fetch_media_async(request: MediaRequest) -> MediaResult:
             )
             if settings.cache_enabled:
                 cached_links = link_cache.get(key)
-                if cached_links is not None:
+                if cached_links is not None and (
+                    request.dry_run or cached_links.via != "yt-dlp"
+                ):
                     log.info("link cache hit for {}", request.url)
                     try:
                         result = await download_resolved(ctx, cached_links)

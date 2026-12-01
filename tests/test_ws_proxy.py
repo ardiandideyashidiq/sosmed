@@ -191,3 +191,51 @@ async def _run_bridge_test(scheme: str) -> None:
         srv.close()
         await srv.wait_closed()
         assert _resolve_proxy_sync(settings) is None
+
+
+def test_trojan_bridge_survives_client_half_close() -> None:
+    async def _run() -> None:
+        async def fake_ws_server(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(
+                    b"HTTP/1.1 101 Switching Protocols\r\n"
+                    b"Upgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\n\r\n"
+                )
+                await writer.drain()
+                _ = await _ws_read_masked_frame(reader)  # trojan header
+                req = await _ws_read_masked_frame(reader)
+                await asyncio.sleep(0.05)
+                writer.write(_ws_server_frame(b"RESP:" + req))
+                writer.write(b"\x88\x00")
+                await writer.drain()
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(fake_ws_server, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        settings = Settings(proxy=f"trojan://mypw@127.0.0.1:{port}?security=none&type=ws")
+        try:
+            local_url = await _ensure_proxy(settings)
+            assert local_url is not None
+            _, _, port_s = local_url.rpartition(":")
+            c_reader, c_writer = await asyncio.open_connection("127.0.0.1", int(port_s))
+            c_writer.write(b"CONNECT target.example:443 HTTP/1.1\r\n\r\n")
+            await c_writer.drain()
+            connect_resp = await c_reader.readuntil(b"\r\n\r\n")
+            assert connect_resp.startswith(b"HTTP/1.1 200")
+            c_writer.write(b"hello")
+            await c_writer.drain()
+            c_writer.write_eof()
+            resp = await c_reader.readexactly(10)
+            assert resp == b"RESP:hello"
+            c_writer.close()
+        finally:
+            await close_shared_clients()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())

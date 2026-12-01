@@ -205,110 +205,172 @@ def test_instagram_carousel_extracts_photos_and_caption(settings, provider) -> N
     assert result.caption == "Carousel caption"
 
 
-def test_youtube_uses_innertube_direct_url(settings, provider) -> None:
-    client = FakeClient(
-        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
-        post={"youtubei/v1/player": {
-            "playabilityStatus": {"status": "OK"},
-            "streamingData": {"formats": [{"itag": 18, "mimeType": "video/mp4",
-                                           "url": "https://yt/video.mp4"}]},
-        }},
+def _fake_ydl_factory(
+    info_factory,
+    *,
+    captured_opts: list[dict] | None = None,
+    error: Exception | None = None,
+    write_ext: str | None = ".mp4",
+    payload: bytes = b"video-bytes",
+):
+    class _FakeYdl:
+        def __init__(self, opts: dict) -> None:
+            self.opts = opts
+            if captured_opts is not None:
+                captured_opts.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict:
+            if error is not None:
+                raise error
+            info = info_factory(url, download, self.opts)
+            if download and write_ext is not None:
+                outtmpl = self.opts["outtmpl"]
+                target = outtmpl.replace("%(ext)s", write_ext.lstrip("."))
+                from pathlib import Path
+
+                p = Path(target)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(payload)
+                info.setdefault("requested_downloads", [{"filepath": str(p)}])
+            return info
+
+    return _FakeYdl
+
+
+def test_youtube_downloads_video_and_caption(settings, provider) -> None:
+    captured: list[dict] = []
+    factory = _fake_ydl_factory(
+        lambda url, download, opts: {
+            "title": "Test Video",
+            "description": "Video description",
+            "requested_formats": [
+                {"url": "https://yt/1080.mp4"},
+                {"url": "https://yt/a.m4a"},
+            ],
+        },
+        captured_opts=captured,
     )
+    client = FakeClient()
     ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", client)
 
-    result = asyncio.run(YouTubeResolver().resolve(ctx))
+    result = asyncio.run(YouTubeResolver(ydl_factory=factory).resolve(ctx))
 
     assert result is not None
-    assert result.via == "innertube-android"
-    assert result.urls == ["https://yt/video.mp4"]
+    assert result.via == "yt-dlp"
+    assert result.urls == ["https://yt/1080.mp4", "https://yt/a.m4a"]
+    assert len(result.items) == 1
+    assert result.items[0].path.name == "youtube_dQw4w9WgXcQ.mp4"
+    assert result.items[0].path.is_file()
+    assert result.items[0].mime == "video/mp4"
+    assert result.caption == "Test Video\n\nVideo description"
+    assert captured[0]["noplaylist"] is True
+    assert captured[0]["merge_output_format"] == "mp4"
 
 
 def test_youtube_music_prefers_opus_audio(settings, provider) -> None:
-    client = FakeClient(
-        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
-        post={"youtubei/v1/player": {
-            "playabilityStatus": {"status": "OK"},
-            "streamingData": {
-                "formats": [{"itag": 18, "mimeType": "video/mp4", "url": "https://yt/video.mp4"}],
-                "adaptiveFormats": [
-                    {"itag": 140, "mimeType": 'audio/mp4; codecs="mp4a.40.2"', "bitrate": 131000, "url": "https://yt/a.m4a"},
-                    {"itag": 251, "mimeType": 'audio/webm; codecs="opus"', "bitrate": 150000, "url": "https://yt/a.opus"},
-                ],
-            },
-        }},
+    captured: list[dict] = []
+    factory = _fake_ydl_factory(
+        lambda url, download, opts: {
+            "title": "Track",
+            "url": "https://yt/a.opus",
+        },
+        captured_opts=captured,
+        write_ext=".opus",
+        payload=b"opus-bytes",
     )
     ctx = make_ctx(
         settings, provider, "youtube",
         "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
-        client, dry_run=True,
+        FakeClient(),
     )
 
-    result = asyncio.run(YouTubeResolver().resolve(ctx))
+    result = asyncio.run(YouTubeResolver(ydl_factory=factory).resolve(ctx))
 
     assert result is not None
     assert result.urls == ["https://yt/a.opus"]
+    assert len(result.items) == 1
+    assert result.items[0].path.suffix == ".opus"
+    assert result.items[0].mime == "audio/opus"
+    assert captured[0]["format"] == "bestaudio/best"
+    assert captured[0]["postprocessors"][0]["preferredcodec"] == "opus"
 
 
-def test_youtube_prefers_highest_adaptive_quality(settings, provider) -> None:
-    client = FakeClient(
-        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
-        post={"youtubei/v1/player": {
-            "playabilityStatus": {"status": "OK"},
-            "streamingData": {
-                "formats": [{"itag": 18, "height": 360, "mimeType": "video/mp4", "url": "https://yt/360.mp4"}],
-                "adaptiveFormats": [
-                    {"itag": 136, "height": 720, "bitrate": 1200000, "mimeType": 'video/mp4; codecs="avc1.4d401f"', "url": "https://yt/720.mp4"},
-                    {"itag": 248, "height": 1080, "bitrate": 2600000, "mimeType": 'video/webm; codecs="vp9"', "url": "https://yt/1080.webm"},
-                    {"itag": 137, "height": 1080, "bitrate": 2400000, "mimeType": 'video/mp4; codecs="avc1.640028"', "url": "https://yt/1080.mp4"},
-                    {"itag": 251, "bitrate": 160000, "mimeType": 'audio/webm; codecs="opus"', "url": "https://yt/a.opus"},
-                    {"itag": 140, "bitrate": 131000, "mimeType": 'audio/mp4; codecs="mp4a.40.2"', "url": "https://yt/a.m4a"},
-                ],
-            },
-        }},
-    )
+def test_youtube_dry_run_returns_urls_without_download(settings, provider) -> None:
+    seen_download: list[bool] = []
+
+    def _info(url: str, download: bool, opts: dict) -> dict:
+        seen_download.append(download)
+        return {
+            "title": "Dry Video",
+            "requested_formats": [
+                {"url": "https://yt/1080.mp4"},
+                {"url": "https://yt/a.m4a"},
+            ],
+        }
+
+    factory = _fake_ydl_factory(_info)
     ctx = make_ctx(
         settings, provider, "youtube",
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-        client, dry_run=True,
+        FakeClient(), dry_run=True,
     )
 
-    result = asyncio.run(YouTubeResolver().resolve(ctx))
+    result = asyncio.run(YouTubeResolver(ydl_factory=factory).resolve(ctx))
 
     assert result is not None
+    assert seen_download == [False]
+    assert result.items == []
     assert result.urls == ["https://yt/1080.mp4", "https://yt/a.m4a"]
-    assert settings.max_bytes == 2 * 1024 * 1024 * 1024
 
 
-def test_youtube_falls_back_across_innertube_clients(settings, provider) -> None:
-    seen_clients: list[str] = []
+def test_youtube_forwards_proxy_and_in_memory_cookies(settings, provider) -> None:
+    from http.cookiejar import Cookie, MozillaCookieJar
+    from pathlib import Path
 
-    class MultiClientFake(FakeClient):
-        async def post_json(self, url: str, payload: dict, **kwargs) -> dict:
-            cname = payload["context"]["client"]["clientName"]
-            seen_clients.append(cname)
-            if cname == "ANDROID":
-                return {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "bot"}}
-            return {
-                "playabilityStatus": {"status": "OK"},
-                "streamingData": {
-                    "formats": [{"itag": 18, "mimeType": "video/mp4", "url": "https://yt/fallback.mp4"}],
-                },
-            }
+    from sosmed.media.auth import _MEMORY_COOKIES, clear_memory_cookies
+    from sosmed.media.models import Platform
 
-    client = MultiClientFake(
-        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
+    jar = MozillaCookieJar()
+    jar.set_cookie(
+        Cookie(
+            version=0, name="SID", value="secret", port=None, port_specified=False,
+            domain=".youtube.com", domain_specified=True, domain_initial_dot=True,
+            path="/", path_specified=True, secure=True, expires=None, discard=True,
+            comment=None, comment_url=None, rest={},
+        )
     )
+    _MEMORY_COOKIES[Platform.YOUTUBE] = (jar, "fp")
+    captured: list[dict] = []
+    seen_cookie_contents: list[str] = []
+
+    def _info(url: str, download: bool, opts: dict) -> dict:
+        cpath = Path(opts["cookiefile"])
+        seen_cookie_contents.append(cpath.read_text())
+        return {"title": "OK", "url": "https://yt/v.mp4"}
+
+    client = FakeClient()
+    client.proxy_url = "http://127.0.0.1:9999"  # type: ignore[attr-defined]
+    factory = _fake_ydl_factory(_info, captured_opts=captured)
     ctx = make_ctx(
         settings, provider, "youtube",
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         client, dry_run=True,
     )
-
-    result = asyncio.run(YouTubeResolver().resolve(ctx))
+    try:
+        result = asyncio.run(YouTubeResolver(ydl_factory=factory).resolve(ctx))
+    finally:
+        clear_memory_cookies()
 
     assert result is not None
-    assert seen_clients == ["ANDROID", "IOS_PRODUCER"]
-    assert result.urls == ["https://yt/fallback.mp4"]
+    assert captured[0]["proxy"] == "http://127.0.0.1:9999"
+    assert "SID" in seen_cookie_contents[0]
+    assert not Path(captured[0]["cookiefile"]).exists()
 
 
 def test_youtube_skips_live_path(settings, provider) -> None:
@@ -317,18 +379,55 @@ def test_youtube_skips_live_path(settings, provider) -> None:
 
 
 def test_youtube_rejects_live_stream_metadata(settings, provider) -> None:
-    client = FakeClient(
-        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
-        post={"youtubei/v1/player": {
-            "playabilityStatus": {"status": "OK"},
-            "videoDetails": {"title": "Live Stream", "isLive": True},
-            "streamingData": {},
-        }},
+    factory = _fake_ydl_factory(
+        lambda url, download, opts: {"title": "Live Stream", "is_live": True, "url": "https://yt/live.m3u8"}
     )
-    ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/watch?v=da-WFG3W9ZI", client)
+    ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/watch?v=da-WFG3W9ZI", FakeClient())
 
     with pytest.raises(ResolverFailed, match="live streams are not supported"):
-        asyncio.run(YouTubeResolver().resolve(ctx))
+        asyncio.run(YouTubeResolver(ydl_factory=factory).resolve(ctx))
+
+
+def test_youtube_maps_bot_check_to_auth_required(settings, provider) -> None:
+    from yt_dlp.utils import DownloadError
+
+    factory = _fake_ydl_factory(
+        lambda url, download, opts: {},
+        error=DownloadError("ERROR: Sign in to confirm you're not a bot"),
+    )
+    ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", FakeClient())
+
+    with pytest.raises(AuthRequired):
+        asyncio.run(YouTubeResolver(ydl_factory=factory).resolve(ctx))
+
+
+def test_youtube_error_containing_age_substring_maps_to_resolver_failed(settings, provider) -> None:
+    from yt_dlp.utils import DownloadError
+
+    factory = _fake_ydl_factory(
+        lambda url, download, opts: {},
+        error=DownloadError("HTTP Error 403: Forbidden on watch page"),
+    )
+    ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", FakeClient())
+
+    with pytest.raises(ResolverFailed):
+        asyncio.run(YouTubeResolver(ydl_factory=factory).resolve(ctx))
+
+
+def test_youtube_rejects_oversized_download(settings, provider) -> None:
+    from dataclasses import replace
+
+    from sosmed.media.errors import FetchError
+
+    small_settings = replace(settings, max_bytes=5)
+    factory = _fake_ydl_factory(
+        lambda url, download, opts: {"title": "Big", "url": "https://yt/big.mp4"},
+        payload=b"0123456789",
+    )
+    ctx = make_ctx(small_settings, provider, "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", FakeClient())
+
+    with pytest.raises(FetchError, match="refusing to write more than 5 bytes"):
+        asyncio.run(YouTubeResolver(ydl_factory=factory).resolve(ctx))
 
 
 def test_reddit_prefers_oauth_when_bearer_is_available(settings, provider) -> None:

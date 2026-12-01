@@ -14,6 +14,7 @@ from sosmed.media import api
 from sosmed.media.config import Settings
 from sosmed.media.errors import MediaNotFound, ResolverFailed, UnsupportedPlatform
 from sosmed.media.models import (
+    AuthTier,
     MediaItem,
     MediaKind,
     MediaRequest,
@@ -216,3 +217,52 @@ def test_fetch_media_dry_run_uses_link_cache(monkeypatch, settings: Settings) ->
     assert calls == 1
     assert first.urls == ["https://media"]
     assert second.urls == ["https://media"]
+
+
+def test_fetch_media_yt_dlp_skips_link_cache_on_download(
+    monkeypatch, settings: Settings, tmp_path: Path
+) -> None:
+    calls = 0
+
+    class _YtDlpStubResolver:
+        name = "yt-dlp"
+        platforms = frozenset({Platform.YOUTUBE})
+        min_tier = AuthTier.NONE
+
+        async def resolve(self, ctx):
+            nonlocal calls
+            calls += 1
+            if ctx.request.dry_run:
+                return MediaResult(
+                    platform=Platform.YOUTUBE,
+                    via=self.name,
+                    urls=["https://yt/video_only.mp4", "https://yt/audio_only.m4a"],
+                )
+            out = tmp_path / "youtube_muxed.mp4"
+            out.write_bytes(b"muxed-mp4")
+            return MediaResult(
+                platform=Platform.YOUTUBE,
+                via=self.name,
+                urls=["https://yt/video_only.mp4", "https://yt/audio_only.m4a"],
+                items=[
+                    MediaItem(
+                        kind=MediaKind.VIDEO,
+                        path=out,
+                        source_url="https://yt/video_only.mp4",
+                        mime="video/mp4",
+                        size=9,
+                    )
+                ],
+            )
+
+    monkeypatch.setattr(api, "_settings", settings)
+    monkeypatch.setattr(api, "_registry", ResolverRegistry([_YtDlpStubResolver()]))
+    monkeypatch.setattr(api, "Client", _FakeClient)
+
+    dry = api.fetch_media(MediaRequest(url="https://www.youtube.com/watch?v=ytdlp123", dry_run=True))
+    full = api.fetch_media(MediaRequest(url="https://www.youtube.com/watch?v=ytdlp123", dry_run=False))
+
+    assert dry.items == []
+    assert calls == 2
+    assert len(full.items) == 1
+    assert full.items[0].path.read_bytes() == b"muxed-mp4"
