@@ -89,6 +89,56 @@ def extract_og_meta(body: bytes) -> tuple[str | None, str | None]:
     return image, desc
 
 
+async def _probe_once(
+    client: Any,
+    url: str,
+    headers: dict[str, str] | None,
+    timeout: float | None,
+) -> str | None:
+    """One probe_redirect attempt; TypeError-tolerant for minimal test fakes."""
+    try:
+        return await client.probe_redirect(url, headers=headers, timeout=timeout)
+    except TypeError:
+        try:
+            return await client.probe_redirect(url, headers=headers)
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001 - a failed probe is a retryable miss, not fatal
+        return None
+
+
+async def _get_location(
+    client: Any,
+    url: str,
+    headers: dict[str, str] | None,
+    timeout: float | None,
+    *,
+    fast: bool,
+) -> str | None:
+    """Resolve one redirect hop via a no-follow GET (Location header or final URL)."""
+    get = getattr(client, "get", None)
+    if get is None:
+        return None
+    try:
+        response = await get(url, headers=headers, follow=False, fast=fast, timeout=timeout)
+    except TypeError:
+        try:
+            response = await get(url, headers=headers, follow=False, fast=fast)
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        location = response.headers.get("location") or str(response.url)
+    except Exception:  # noqa: BLE001
+        return None
+    if not location:
+        return None
+    from urllib.parse import urljoin
+
+    return urljoin(url, location)
+
+
 async def expand_shortlink(
     client: Any,
     url: str,
@@ -96,13 +146,37 @@ async def expand_shortlink(
     headers: dict[str, str] | None = None,
     stop_pattern: re.Pattern[str] | None = None,
     max_hops: int = 4,
+    timeout: float | None = None,
+    retries: int = 2,
 ) -> str:
-    """Follow redirects without downloading response bodies until stop_pattern matches or 200."""
+    """Follow redirects without downloading response bodies until stop_pattern matches or 200.
+
+    Each hop is retried when the probe misses (proxied HEAD requests can time
+    out transiently), and falls back to no-follow GET hops, httpx first and
+    then the TLS-impersonated engine, before giving up on that hop.
+    """
+    import asyncio
+
     current = url
     for _ in range(max_hops):
         if stop_pattern and stop_pattern.search(current):
             return current
-        next_url = await client.probe_redirect(current, headers=headers)
+        next_url: str | None = None
+        for attempt in range(retries + 1):
+            probed = await _probe_once(client, current, headers, timeout)
+            if probed is not None:
+                # A non-None probe is definitive, including "same URL" (a 200
+                # terminal response); only None means the probe missed.
+                next_url = probed
+                break
+            if attempt < retries:
+                await asyncio.sleep(0.4 * (attempt + 1))
+        if next_url is None:
+            for fast in (True, False):
+                candidate = await _get_location(client, current, headers, timeout, fast=fast)
+                if candidate and candidate != current:
+                    next_url = candidate
+                    break
         if not next_url or next_url == current:
             return current
         current = next_url

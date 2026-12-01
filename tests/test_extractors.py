@@ -59,6 +59,88 @@ def test_expand_shortlink_stops_on_pattern() -> None:
     assert client.calls == 1
 
 
+def test_expand_shortlink_retries_transient_probe_timeout() -> None:
+    """Regression: a proxied HEAD that times out once (empty-error 5s timeout
+    on a Reddit /s/ link) must not abort expansion."""
+
+    class FlakyProbeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def probe_redirect(self, url: str, **kwargs):
+            self.calls += 1
+            if self.calls < 3:
+                return None  # probe_redirect swallows timeouts as None
+            return "https://www.reddit.com/r/sub/comments/xyz/post/"
+
+    client = FlakyProbeClient()
+    resolved = asyncio.run(
+        expand_shortlink(
+            client,
+            "https://www.reddit.com/r/sub/s/abc",
+            stop_pattern=re.compile(r"/comments/[a-z0-9]+/"),
+            timeout=15.0,
+            retries=2,
+        )
+    )
+    assert resolved == "https://www.reddit.com/r/sub/comments/xyz/post/"
+    assert client.calls == 3
+
+
+def test_expand_shortlink_falls_back_to_get_when_probe_always_misses() -> None:
+    from types import SimpleNamespace
+
+    class DeadProbeClient:
+        async def probe_redirect(self, url: str, **kwargs):
+            return None
+
+        async def get(self, url: str, **kwargs):
+            if kwargs.get("fast") is False:
+                raise RuntimeError("fast engine should be tried first")
+            return SimpleNamespace(
+                headers={"location": "https://www.reddit.com/r/sub/comments/xyz/post/"},
+                url=url,
+            )
+
+    resolved = asyncio.run(
+        expand_shortlink(
+            DeadProbeClient(),
+            "https://www.reddit.com/r/sub/s/abc",
+            stop_pattern=re.compile(r"/comments/[a-z0-9]+/"),
+            timeout=15.0,
+            retries=1,
+        )
+    )
+    assert resolved == "https://www.reddit.com/r/sub/comments/xyz/post/"
+
+
+def test_expand_shortlink_falls_back_to_curl_get_when_fast_get_fails() -> None:
+    from types import SimpleNamespace
+
+    class CurlOnlyClient:
+        async def probe_redirect(self, url: str, **kwargs):
+            return None
+
+        async def get(self, url: str, **kwargs):
+            if kwargs.get("fast"):
+                raise RuntimeError("fast engine blocked")
+            return SimpleNamespace(
+                headers={"location": "https://www.reddit.com/r/sub/comments/xyz/post/"},
+                url=url,
+            )
+
+    resolved = asyncio.run(
+        expand_shortlink(
+            CurlOnlyClient(),
+            "https://www.reddit.com/r/sub/s/abc",
+            stop_pattern=re.compile(r"/comments/[a-z0-9]+/"),
+            timeout=15.0,
+            retries=0,
+        )
+    )
+    assert resolved == "https://www.reddit.com/r/sub/comments/xyz/post/"
+
+
 def test_link_cache_roundtrip(settings) -> None:
     LinkCache._mem.clear()
     cache = LinkCache(settings)

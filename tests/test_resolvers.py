@@ -557,6 +557,72 @@ def test_reddit_falls_back_to_vxreddit_when_json_endpoints_fail(settings, provid
     assert result.caption == f"lmao\n\n{long_desc}"
 
 
+def test_reddit_share_link_survives_probe_and_fast_get_failure(settings, provider) -> None:
+    """Regression for the /s/ 45vKJJxuD5 failure: probe timed out, fast GET
+    timed out, resolver returned no result. The curl/cookie GET must rescue it."""
+    from sosmed.media.errors import FetchError
+
+    listing = [{"data": {"children": [{"data": {
+        "is_self": True,
+        "title": "anathema: native macOS 27 kernel and boot",
+        "selftext": "Body text",
+        "url": "https://www.reddit.com/r/hackintosh/comments/1y9p7r0/post/",
+    }}]}}]
+
+    class CurlRescueClient(FakeClient):
+        async def probe_redirect(self, url: str, **kwargs):
+            return None  # timed out, as in production
+
+        async def get(self, url: str, **kwargs):
+            if kwargs.get("fast"):
+                raise FetchError(f"GET {url}: ReadTimeout()")
+            return FakeResponse(
+                url="https://www.reddit.com/r/hackintosh/s/45vKJJxuD5",
+                headers={"location": "https://www.reddit.com/r/hackintosh/comments/1y9p7r0/post/"},
+            )
+
+    client = CurlRescueClient(json={"old.reddit.com/comments/1y9p7r0": listing})
+    ctx = make_ctx(
+        settings, provider, "reddit",
+        "https://www.reddit.com/r/hackintosh/s/45vKJJxuD5",
+        client,
+    )
+
+    result = asyncio.run(RedditResolver().resolve(ctx))
+
+    assert result is not None
+    assert "anathema" in (result.caption or "")
+
+
+def test_reddit_uses_cookie_json_when_fast_json_is_blocked(settings, provider) -> None:
+    """Anonymous fast JSON returns 403 from datacenter egress; the session
+    cookie path (fast=False) returns the real listing."""
+    from sosmed.media.errors import FetchError
+
+    listing = [{"data": {"children": [{"data": {
+        "url": "https://i.redd.it/ballerina.jpg", "is_video": False, "title": "Ballerinas",
+    }}]}}]
+
+    class CookieJsonClient(FakeClient):
+        async def json(self, url: str, **kwargs):
+            if kwargs.get("fast"):
+                raise FetchError(f"GET {url} -> HTTP 403")
+            return listing
+
+    client = CookieJsonClient()
+    ctx = make_ctx(
+        settings, provider, "reddit",
+        "https://www.reddit.com/r/SipsTea/comments/1y6mrva/post/",
+        client,
+    )
+
+    result = asyncio.run(RedditResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "cookie-json"
+    assert result.urls == ["https://i.redd.it/ballerina.jpg"]
+
+
 def test_x_syndication_media_details(settings, provider) -> None:
     client = FakeClient(json={"cdn.syndication.twimg.com": {
         "text": "X caption",

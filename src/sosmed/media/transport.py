@@ -257,8 +257,10 @@ class Client:
                 timeout=req_timeout if req_timeout is not None else httpx.USE_CLIENT_DEFAULT,
             )
         except Exception as exc:
-            self.log.error("API GET failed url={} error={}", url, exc)
-            raise FetchError(f"GET {url}: {exc}") from exc
+            self.log.error(
+                "API GET failed url={} error={}: {!r}", url, type(exc).__name__, exc
+            )
+            raise FetchError(f"GET {url}: {exc!r}") from exc
         elapsed = (time.monotonic() - started) * 1000
         self.log.debug(
             "HTTPX GET {} -> {} ({} bytes, {:.0f}ms)",
@@ -294,7 +296,7 @@ class Client:
                 timeout=timeout or self.settings.resolve_timeout,
             )
         except Exception as exc:
-            self.log.error("API POST failed url={} error={}", url, exc)
+            self.log.error("API POST failed url={} error={}: {!r}", url, type(exc).__name__, exc)
             raise FetchError(f"POST {url}: {exc}") from exc
         self.log.debug(
             "HTTPX POST {} -> {} ({:.0f}ms)",
@@ -316,11 +318,16 @@ class Client:
         """Resolve one redirect hop via httpx HEAD (falling back to stream GET) without body transfer."""
         client = _get_httpx_client(self.settings)
         merged = self._headers(headers, url)
+        cookies = self._httpx_cookies(url)
         req_timeout = timeout or self.settings.resolve_timeout
         started = time.monotonic()
         try:
             resp = await client.head(
-                url, headers=merged, follow_redirects=False, timeout=req_timeout
+                url,
+                headers=merged,
+                cookies=cookies,
+                follow_redirects=False,
+                timeout=req_timeout,
             )
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location")
@@ -331,17 +338,31 @@ class Client:
                     (time.monotonic() - started) * 1000,
                 )
                 return urljoin(str(resp.url), loc) if loc else None
-            if resp.status_code == 405:
+            if resp.status_code in (405, 403, 429) or resp.status_code >= 400:
+                # Some hosts refuse HEAD or anonymous probes; a streamed GET
+                # with session cookies often still exposes the Location.
                 async with client.stream(
-                    "GET", url, headers=merged, follow_redirects=False, timeout=req_timeout
+                    "GET",
+                    url,
+                    headers=merged,
+                    cookies=cookies,
+                    follow_redirects=False,
+                    timeout=req_timeout,
                 ) as sresp:
                     loc = sresp.headers.get("location")
                     if loc:
                         return urljoin(str(sresp.url), loc)
+                    if sresp.status_code >= 400:
+                        return None
                     return str(sresp.url)
             return str(resp.url)
         except Exception as exc:  # noqa: BLE001
-            self.log.debug("probe_redirect failed url={} error={}", url, exc)
+            self.log.debug(
+                "probe_redirect failed url={} error={}: {!r}",
+                url,
+                type(exc).__name__,
+                exc,
+            )
             return None
 
     async def head(self, url: str, *, fast: bool = False, timeout: float = 2.5) -> int:
@@ -382,7 +403,7 @@ class Client:
                 allow_redirects=follow,
             )
         except Exception as exc:
-            self.log.error("GET failed url={} error={}", url, exc)
+            self.log.error("GET failed url={} error={}: {!r}", url, type(exc).__name__, exc)
             raise FetchError(f"GET {url}: {exc}") from exc
         elapsed = (time.monotonic() - started) * 1000
         self.log.debug(
@@ -433,7 +454,7 @@ class Client:
             raise
         except Exception as exc:
             if not buf:
-                self.log.error("STREAM failed url={} error={}", url, exc)
+                self.log.error("STREAM failed url={} error={}: {!r}", url, type(exc).__name__, exc)
                 raise FetchError(f"GET {url}: {exc}") from exc
         elapsed = (time.monotonic() - started) * 1000
         self.log.debug(

@@ -24,7 +24,9 @@ _OG_META_RE = re.compile(
 )
 
 UA = "python:sosmed:0.1 (by /u/anonymous)"
+_BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
 _VXREDDIT_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+_SHORTLINK_TIMEOUT = 15.0
 _REJECTED_BEARERS: set[str] = set()
 
 
@@ -77,18 +79,33 @@ class RedditResolver(Resolver):
         if not match:
             if hasattr(ctx.client, "probe_redirect"):
                 resolved_url = await expand_shortlink(
-                    ctx.client, url, headers={"User-Agent": UA}, stop_pattern=_COMMENTS_RE
+                    ctx.client,
+                    url,
+                    headers={"User-Agent": UA},
+                    stop_pattern=_COMMENTS_RE,
+                    timeout=_SHORTLINK_TIMEOUT,
+                    retries=2,
                 )
                 match = _COMMENTS_RE.search(resolved_url)
             if not match:
-                try:
-                    response = await ctx.client.get(
-                        url, headers={"User-Agent": UA}, follow=False, fast=True
-                    )
-                    resolved_url = response.headers.get("location") or str(response.url)
-                    match = _COMMENTS_RE.search(resolved_url)
-                except FetchError:
-                    match = None
+                # Last resort for /s/ share links: a no-follow GET, first on the
+                # fast engine, then on the TLS-impersonated engine carrying the
+                # session cookies from cookies/reddit.txt.
+                for fast, ua in ((True, UA), (False, _BROWSER_UA)):
+                    try:
+                        response = await ctx.client.get(
+                            url,
+                            headers={"User-Agent": ua},
+                            follow=False,
+                            fast=fast,
+                            timeout=_SHORTLINK_TIMEOUT,
+                        )
+                        resolved_url = response.headers.get("location") or str(response.url)
+                        match = _COMMENTS_RE.search(resolved_url)
+                    except Exception:  # noqa: BLE001 - FetchError or fake-client miss
+                        match = None
+                    if match:
+                        break
         if not match:
             return None
         post_id = match.group(1)
@@ -97,6 +114,7 @@ class RedditResolver(Resolver):
         params = {"raw_json": "1", "limit": "1", "depth": "0"}
         data = None
         used_oauth = False
+        used_cookie_json = False
         if ctx.client.bearer and not _is_bearer_rejected(
             ctx.client.bearer, ctx.settings.cache_dir, ctx.settings.cache_enabled
         ):
@@ -125,17 +143,21 @@ class RedditResolver(Resolver):
                     fast=True,
                 )
             except (FetchError, ValueError) as exc:
-                ctx.log.debug("old.reddit.com failed ({}), trying vxreddit.com", exc)
-                fallback = await self._vxreddit_fallback(ctx, post_id)
-                if fallback is not None:
-                    return fallback
-                raise AuthRequired("cookies", "all Reddit JSON endpoints failed") from exc
+                ctx.log.debug("old.reddit.com fast JSON failed: {}", exc)
+                data = await self._cookie_json(ctx, post_id, params)
+                used_cookie_json = data is not None
+                if data is None:
+                    ctx.log.debug("cookie JSON failed, trying vxreddit.com")
+                    fallback = await self._vxreddit_fallback(ctx, post_id)
+                    if fallback is not None:
+                        return fallback
+                    raise AuthRequired("cookies", "all Reddit JSON endpoints failed") from exc
 
         post = data[0]["data"]["children"][0]["data"]
         urls = self._media_urls(post)
         title = str(post.get("title") or "").strip()
         selftext = str(post.get("selftext") or "").strip()
-        via = "oauth" if used_oauth else "public-json"
+        via = "oauth" if used_oauth else ("cookie-json" if used_cookie_json else "public-json")
         if not urls:
             text_body = f"{title}\n\n{selftext}" if (title and selftext) else (selftext or title)
             if not text_body:
@@ -162,6 +184,29 @@ class RedditResolver(Resolver):
         ]
         await collect_many(ctx, result, entries, referer="https://www.reddit.com/")
         return result
+
+    async def _cookie_json(
+        self, ctx: ResolveContext, post_id: str, params: dict[str, str]
+    ) -> object | None:
+        """Fetch post JSON with the session cookies via the TLS-impersonated engine.
+
+        Anonymous and OAuth access are unreliable from datacenter egress and
+        the token_v2 bearer in cookies/reddit.txt can expire, while the
+        reddit_session cookie stays valid far longer. Validated live on both
+        /s/ test posts: old.reddit and www.reddit .json return 200 through
+        this path when the fast anonymous path returns 403.
+        """
+        for host in ("old.reddit.com", "www.reddit.com"):
+            try:
+                return await ctx.client.json(
+                    f"https://{host}/comments/{post_id}/.json",
+                    params=params,
+                    headers={"User-Agent": _BROWSER_UA},
+                    fast=False,
+                )
+            except Exception as exc:  # noqa: BLE001 - try the next host
+                ctx.log.debug("cookie JSON via {} failed: {!r}", host, exc)
+        return None
 
     async def _vxreddit_fallback(self, ctx: ResolveContext, post_id: str) -> MediaResult | None:
         try:
