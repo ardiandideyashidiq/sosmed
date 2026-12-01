@@ -1,0 +1,14 @@
+.git/
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+.env
+cookies/
+cookies.enc
+out/
+logs/
+tests/
+tests_e2e/
+benchmarks/
