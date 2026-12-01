@@ -120,6 +120,10 @@ TikTok), `SOSMED_BOT_TOKEN` (alternatif `BOT_TOKEN`).
 
 ## Docker (background)
 
+`Dockerfile` memakai multi-stage build (Python 3.15 + `uv` + `ffmpeg`), sehingga
+update kode di `src/` tetap memakai layer cache dependency selama
+`pyproject.toml` dan `uv.lock` tidak berubah.
+
 ```bash
 cp .env.example .env
 # isi BOT_TOKEN (dan opsi lain di .env)
@@ -128,10 +132,19 @@ docker compose up -d --build
 
 Untuk mengaktifkan Local Telegram Bot API server (upload hingga 2 GB), isi
 `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, dan
-`SOSMED_BOT_API_URL=http://telegram-bot-api:8081` di `.env`, lalu:
+`SOSMED_BOT_API_URL=http://telegram-bot-api:8081` di `.env`, lalu **wajib**
+sertakan `--profile local-api`:
 
 ```bash
 docker compose --profile local-api up -d --build
+```
+
+Update repo & restart container:
+
+```bash
+git pull
+docker compose --profile local-api up -d --build   # atau tanpa --profile jika tidak pakai local-api
+docker compose logs -f --tail=50 sosmed-bot
 ```
 
 ## Test
