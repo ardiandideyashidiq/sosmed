@@ -17,6 +17,14 @@ def _cache_default() -> Path:
     return root / "sosmed"
 
 
+_TWO_GIB = 2 * 1024 * 1024 * 1024
+
+
+def _default_max_bytes() -> int:
+    raw = (os.environ.get("SOSMED_MAX_BYTES") or "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else _TWO_GIB
+
+
 def _default_proxy() -> str | None:
     if explicit := os.environ.get("SOSMED_PROXY"):
         return explicit.strip() or None
@@ -43,7 +51,7 @@ class Settings:
     timeout: int = 40
     connect_timeout: float = 2.0
     resolve_timeout: float = 5.0
-    max_bytes: int = 500 * 1024 * 1024
+    max_bytes: int = field(default_factory=_default_max_bytes)
     allow_third_party: bool = False
     verbose: bool = True
     proxy: str | None = field(default_factory=_default_proxy)
@@ -60,5 +68,6 @@ class Settings:
             cache_enabled=os.environ.get("SOSMED_CACHE", "1").lower() not in {"0", "false", "no"},
             cache_ttl=int(os.environ.get("SOSMED_CACHE_TTL", "3600")),
             link_cache_ttl=int(os.environ.get("SOSMED_LINK_CACHE_TTL", "900")),
+            max_bytes=_default_max_bytes(),
             proxy=_default_proxy(),
         )

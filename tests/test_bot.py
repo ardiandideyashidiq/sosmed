@@ -107,6 +107,7 @@ def test_bot_config_from_env(monkeypatch, tmp_path: Path) -> None:
     assert config.admin_ids == frozenset({1, 2})
     assert config.env_allowed_chat_ids == frozenset({-1001, -1002})
     assert config.allowed_chats_path == tmp_path / "sosmed" / "allowed_chats.json"
+    assert config.max_upload_bytes == 2 * 1024 * 1024 * 1024
 
 
 def test_render_bar() -> None:

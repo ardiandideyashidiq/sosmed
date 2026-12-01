@@ -249,6 +249,36 @@ def test_youtube_music_prefers_opus_audio(settings, provider) -> None:
     assert result.urls == ["https://yt/a.opus"]
 
 
+def test_youtube_prefers_highest_adaptive_quality(settings, provider) -> None:
+    client = FakeClient(
+        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
+        post={"youtubei/v1/player": {
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "formats": [{"itag": 18, "height": 360, "mimeType": "video/mp4", "url": "https://yt/360.mp4"}],
+                "adaptiveFormats": [
+                    {"itag": 136, "height": 720, "bitrate": 1200000, "mimeType": 'video/mp4; codecs="avc1.4d401f"', "url": "https://yt/720.mp4"},
+                    {"itag": 248, "height": 1080, "bitrate": 2600000, "mimeType": 'video/webm; codecs="vp9"', "url": "https://yt/1080.webm"},
+                    {"itag": 137, "height": 1080, "bitrate": 2400000, "mimeType": 'video/mp4; codecs="avc1.640028"', "url": "https://yt/1080.mp4"},
+                    {"itag": 251, "bitrate": 160000, "mimeType": 'audio/webm; codecs="opus"', "url": "https://yt/a.opus"},
+                    {"itag": 140, "bitrate": 131000, "mimeType": 'audio/mp4; codecs="mp4a.40.2"', "url": "https://yt/a.m4a"},
+                ],
+            },
+        }},
+    )
+    ctx = make_ctx(
+        settings, provider, "youtube",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        client, dry_run=True,
+    )
+
+    result = asyncio.run(YouTubeResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.urls == ["https://yt/1080.mp4", "https://yt/a.m4a"]
+    assert settings.max_bytes == 2 * 1024 * 1024 * 1024
+
+
 def test_youtube_skips_live_path(settings, provider) -> None:
     ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/live/da-WFG3W9ZI", FakeClient())
     assert asyncio.run(YouTubeResolver().resolve(ctx)) is None

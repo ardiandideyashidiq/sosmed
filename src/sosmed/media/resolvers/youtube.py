@@ -58,6 +58,41 @@ def _save_cached_key(ctx: ResolveContext, key: str) -> None:
         pass
 
 
+def _pick_best_video(adaptive: list[dict]) -> dict | None:
+    videos = [f for f in adaptive if "video" in f.get("mimeType", "").lower()]
+    if not videos:
+        return None
+    return max(
+        videos,
+        key=lambda f: (
+            f.get("height") or 0,
+            "mp4" in f.get("mimeType", "").lower(),
+            "avc1" in f.get("mimeType", "").lower(),
+            f.get("bitrate") or 0,
+        ),
+    )
+
+
+def _pick_best_audio(adaptive: list[dict], *, prefer_mp4: bool) -> dict | None:
+    audios = [f for f in adaptive if "audio" in f.get("mimeType", "").lower()]
+    if not audios:
+        return None
+    preferred = "mp4" if prefer_mp4 else "opus"
+    pool = [f for f in audios if preferred in f.get("mimeType", "").lower()] or audios
+    return max(pool, key=lambda f: f.get("bitrate") or 0)
+
+
+def _pick_best_progressive(formats: list[dict]) -> dict:
+    return max(
+        formats,
+        key=lambda f: (
+            f.get("height") or 0,
+            f.get("bitrate") or 0,
+            f.get("itag") == 18,
+        ),
+    )
+
+
 class YouTubeResolver(Resolver):
     name = "innertube-android"
     platforms = frozenset({Platform.YOUTUBE})
@@ -121,48 +156,65 @@ class YouTubeResolver(Resolver):
             if audio_res is not None:
                 return audio_res
 
+        video = _pick_best_video(adaptive)
+        audio = _pick_best_audio(adaptive, prefer_mp4=True)
+        if video and audio:
+            result.warnings.append("adaptive DASH: merged with ffmpeg")
+            if ctx.request.dry_run:
+                result.urls.extend([video["url"], audio["url"]])
+                return result
+
+            vpath, apath = await asyncio.gather(
+                ctx.client.download(
+                    video["url"],
+                    ctx.out_dir / f"youtube_{video_id}.video.mp4",
+                    referer="https://www.youtube.com/",
+                ),
+                ctx.client.download(
+                    audio["url"],
+                    ctx.out_dir / f"youtube_{video_id}.audio.m4a",
+                    referer="https://www.youtube.com/",
+                ),
+            )
+            merged = ctx.out_dir / f"youtube_{video_id}.mp4"
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
+                    "-c", "copy", str(merged),
+                )
+                rc = await proc.wait()
+                if rc == 0 and merged.is_file():
+                    result.urls.append(video["url"])
+                    result.items.append(
+                        MediaItem(
+                            kind=MediaKind.VIDEO,
+                            path=merged,
+                            source_url=video["url"],
+                            mime="video/mp4",
+                            size=merged.stat().st_size,
+                        )
+                    )
+                    return result
+                if not formats:
+                    raise ResolverFailed(self.name, f"ffmpeg exited with {rc}")
+                ctx.log.warning("ffmpeg exited with {}, falling back to progressive format", rc)
+            except OSError as exc:
+                if not formats:
+                    raise ResolverFailed(self.name, "ffmpeg merge failed", exc) from exc
+                ctx.log.warning("ffmpeg merge failed ({}), falling back to progressive format", exc)
+            finally:
+                vpath.unlink(missing_ok=True)
+                apath.unlink(missing_ok=True)
+
         if formats:
-            chosen = next((f for f in formats if f.get("itag") == 18), formats[0])
+            chosen = _pick_best_progressive(formats)
             await collect(
                 ctx, result, chosen["url"], f"youtube_{video_id}.mp4", MediaKind.VIDEO,
                 referer="https://www.youtube.com/",
             )
             return result
 
-        adaptive = [f for f in streaming.get("adaptiveFormats", []) if f.get("url")]
-        video = next((f for f in adaptive if "video" in f.get("mimeType", "")), None)
-        audio = next((f for f in adaptive if "audio" in f.get("mimeType", "")), None)
-        if not (video and audio):
-            raise ResolverFailed(self.name, "no direct video/audio formats")
-        result.warnings.append("adaptive DASH: merged with ffmpeg")
-        if ctx.request.dry_run:
-            result.urls.extend([video["url"], audio["url"]])
-            return result
-
-        vpath, apath = await asyncio.gather(
-            ctx.client.download(video["url"], ctx.out_dir / f"youtube_{video_id}.video.mp4"),
-            ctx.client.download(audio["url"], ctx.out_dir / f"youtube_{video_id}.audio.m4a"),
-        )
-        merged = ctx.out_dir / f"youtube_{video_id}.mp4"
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-y", "-loglevel", "error", "-i", str(vpath), "-i", str(apath),
-                "-c", "copy", str(merged),
-            )
-            rc = await proc.wait()
-            if rc != 0:
-                raise ResolverFailed(self.name, f"ffmpeg exited with {rc}")
-        except OSError as exc:
-            raise ResolverFailed(self.name, "ffmpeg merge failed", exc) from exc
-        finally:
-            vpath.unlink(missing_ok=True)
-            apath.unlink(missing_ok=True)
-        result.urls.append(video["url"])
-        result.items.append(
-            MediaItem(kind=MediaKind.VIDEO, path=merged, source_url=video["url"],
-                      mime="video/mp4", size=merged.stat().st_size)
-        )
-        return result
+        raise ResolverFailed(self.name, "no direct video/audio formats")
 
     async def _resolve_audio(
         self,
@@ -172,10 +224,7 @@ class YouTubeResolver(Resolver):
         formats: list[dict],
         video_id: str,
     ) -> MediaResult | None:
-        audios = [f for f in adaptive if "audio" in f.get("mimeType", "")]
-        opus_audios = [f for f in audios if "opus" in f.get("mimeType", "").lower()]
-        pool = opus_audios or audios
-        best = max(pool, key=lambda f: f.get("bitrate") or 0) if pool else None
+        best = _pick_best_audio(adaptive, prefer_mp4=False)
         if best is None and not formats:
             return None
 

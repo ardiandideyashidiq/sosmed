@@ -21,13 +21,21 @@ def _xdg_config_home() -> Path:
     return Path(override).expanduser() if override else Path.home() / ".config"
 
 
+_TWO_GIB = 2 * 1024 * 1024 * 1024
+
+
+def _default_max_upload_bytes() -> int:
+    raw = (os.environ.get("SOSMED_MAX_UPLOAD_BYTES") or "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else _TWO_GIB
+
+
 @dataclass(frozen=True)
 class BotConfig:
     token: str
     admin_ids: frozenset[int]
     env_allowed_chat_ids: frozenset[int]
     config_home: Path
-    max_upload_bytes: int = 50 * 1024 * 1024
+    max_upload_bytes: int = _TWO_GIB
     progress_min_seconds: float = 6.0
     progress_min_percent: int = 25
     max_links_per_message: int = 10
@@ -48,6 +56,7 @@ class BotConfig:
             admin_ids=_ids(os.environ.get("SOSMED_ADMIN_IDS", "")),
             env_allowed_chat_ids=_ids(os.environ.get("SOSMED_ALLOWED_CHAT_IDS", "")),
             config_home=_xdg_config_home(),
+            max_upload_bytes=_default_max_upload_bytes(),
             allow_third_party=os.environ.get("SOSMED_ALLOW_THIRD_PARTY", "0").lower()
             in {"1", "true", "yes"},
         )
