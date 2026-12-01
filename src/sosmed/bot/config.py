@@ -41,6 +41,7 @@ class BotConfig:
     max_links_per_message: int = 10
     max_queue_per_chat: int = 20
     allow_third_party: bool = False
+    api_url: str | None = None
 
     @property
     def allowed_chats_path(self) -> Path:
@@ -59,4 +60,10 @@ class BotConfig:
             max_upload_bytes=_default_max_upload_bytes(),
             allow_third_party=os.environ.get("SOSMED_ALLOW_THIRD_PARTY", "0").lower()
             in {"1", "true", "yes"},
+            api_url=(
+                os.environ.get("SOSMED_BOT_API_URL")
+                or os.environ.get("TELEGRAM_API_URL")
+                or ""
+            ).strip()
+            or None,
         )

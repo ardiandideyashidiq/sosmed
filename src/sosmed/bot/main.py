@@ -13,6 +13,7 @@ import uvloop
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 
 from sosmed import Settings, configure, shutdown, warm_connections_async
@@ -49,7 +50,13 @@ async def run_bot() -> None:
     chats = AllowedChatsStore(config.allowed_chats_path)
     queue = DownloadQueueManager(config)
 
-    session = AiohttpSession(json_loads=orjson.loads, json_dumps=_orjson_dumps)
+    session_kwargs: dict[str, Any] = {
+        "json_loads": orjson.loads,
+        "json_dumps": _orjson_dumps,
+    }
+    if config.api_url:
+        session_kwargs["api"] = TelegramAPIServer.from_base(config.api_url, is_local=True)
+    session = AiohttpSession(**session_kwargs)
     bot = Bot(
         token=config.token,
         session=session,

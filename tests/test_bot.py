@@ -100,6 +100,7 @@ def test_bot_config_from_env(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("SOSMED_ADMIN_IDS", "1, 2,x")
     monkeypatch.setenv("SOSMED_ALLOWED_CHAT_IDS", "-1001,-1002")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("SOSMED_BOT_API_URL", "http://127.0.0.1:8081")
 
     config = BotConfig.from_env()
 
@@ -108,6 +109,7 @@ def test_bot_config_from_env(monkeypatch, tmp_path: Path) -> None:
     assert config.env_allowed_chat_ids == frozenset({-1001, -1002})
     assert config.allowed_chats_path == tmp_path / "sosmed" / "allowed_chats.json"
     assert config.max_upload_bytes == 2 * 1024 * 1024 * 1024
+    assert config.api_url == "http://127.0.0.1:8081"
 
 
 def test_render_bar() -> None:
