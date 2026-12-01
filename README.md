@@ -29,8 +29,14 @@ await shutdown()
 
 - `MediaRequest.allow_third_party=True` mengizinkan resolver fallback TikTok
   (default mati).
+- YouTube memilih kualitas tertinggi dari `adaptiveFormats` (resolusi & bitrate
+  terbaik, merge video+audio ke `.mp4` dengan `ffmpeg`), dengan fallback ke
+  format progresif dan multi-client InnerTube (`ANDROID` → `IOS_PRODUCER` → `IOS`).
 - `MediaRequest.want="audio"` (atau URL `music.youtube.com`) mengekstrak audio
   Opus (`.opus`) dari YouTube/YouTube Music dengan fallback progresif + `ffmpeg`.
+- Proxy mendukung HTTP/HTTPS/SOCKS serta bridge pure-Python untuk
+  `trojan://` dan `vless://` (WebSocket + TLS) lewat `SOSMED_PROXY` (atau
+  `HTTPS_PROXY`).
 - Cookie dibaca dari `SOSMED_COOKIE_DIR` (default `cookies/`, sudah
   di-gitignore), mis. `cookies/reddit.txt`, `cookies/facebook.txt`,
   `cookies/instagram.txt`, `cookies/tiktok.txt`.
@@ -88,7 +94,10 @@ Perilaku:
 - Hasil di-cache di disk (default `$XDG_CACHE_HOME/sosmed`, TTL 1 jam):
   kunci = URL kanonik (tanpa parameter tracking) + fingerprint cookie.
   `SOSMED_CACHE=0` mematikan, `SOSMED_CACHE_TTL=<detik>` mengatur TTL.
-- File > 50 MB tidak diunggah; bot mengirim peringatan ukuran.
+- Batas download & upload/leech default **2 GiB** (`SOSMED_MAX_BYTES` dan
+  `SOSMED_MAX_UPLOAD_BYTES`). Untuk mengirim file > 50 MB di Telegram,
+  arahkan `SOSMED_BOT_API_URL` ke Local Telegram Bot API server; file di atas
+  batas akan dilewati dengan peringatan ukuran.
 - File sementara dibuat di `TemporaryDirectory` dan dihapus setelah upload.
 
 Di grup, bot hanya merespons pesan teks/caption dari user (bukan bot lain,
@@ -105,8 +114,25 @@ Perubahan dibaca langsung oleh handler; tidak perlu restart.
 
 Env lain: `SOSMED_COOKIE_DIR`, `SOSMED_OUT_DIR`, `SOSMED_LOG_DIR`,
 `SOSMED_CACHE_DIR`, `SOSMED_LINK_CACHE_TTL`, `SOSMED_CONNECT_TIMEOUT`,
-`SOSMED_RESOLVE_TIMEOUT`, `SOSMED_ALLOW_THIRD_PARTY=1` (fallback TikTok),
-`SOSMED_BOT_TOKEN` (alternatif `BOT_TOKEN`).
+`SOSMED_RESOLVE_TIMEOUT`, `SOSMED_MAX_BYTES`, `SOSMED_MAX_UPLOAD_BYTES`,
+`SOSMED_PROXY`, `SOSMED_BOT_API_URL`, `SOSMED_ALLOW_THIRD_PARTY=1` (fallback
+TikTok), `SOSMED_BOT_TOKEN` (alternatif `BOT_TOKEN`).
+
+## Docker (background)
+
+```bash
+cp .env.example .env
+# isi BOT_TOKEN (dan opsi lain di .env)
+docker compose up -d --build
+```
+
+Untuk mengaktifkan Local Telegram Bot API server (upload hingga 2 GB), isi
+`TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, dan
+`SOSMED_BOT_API_URL=http://telegram-bot-api:8081` di `.env`, lalu:
+
+```bash
+docker compose --profile local-api up -d --build
+```
 
 ## Test
 
