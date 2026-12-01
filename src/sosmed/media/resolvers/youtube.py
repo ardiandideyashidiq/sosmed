@@ -15,12 +15,54 @@ _INNERTUBE_API_KEY: str | None = None
 _API_KEY_RE = re.compile(r'"INNERTUBE_API_KEY":"([^"]+)"')
 _VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|embed/|watch/|/v/)([\w-]{11})")
 
-PLAYER_CLIENT = {
-    "clientName": "ANDROID",
-    "clientVersion": "20.10.38",
-    "androidSdkVersion": 30,
-    "hl": "en",
-}
+_PLAYER_CLIENTS: tuple[tuple[str, dict], ...] = (
+    (
+        "3",
+        {
+            "clientName": "ANDROID",
+            "clientVersion": "21.26.364",
+            "androidSdkVersion": 30,
+            "userAgent": "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+            "osName": "Android",
+            "osVersion": "11",
+            "hl": "en",
+        },
+    ),
+    (
+        "92",
+        {
+            "clientName": "IOS_PRODUCER",
+            "clientVersion": "0.147.945",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "userAgent": (
+                "com.google.ios.youtubeproducer/0.147.945 "
+                "(iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+            ),
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
+            "hl": "en",
+        },
+    ),
+    (
+        "5",
+        {
+            "clientName": "IOS",
+            "clientVersion": "21.26.4",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "userAgent": (
+                "com.google.ios.youtube/21.26.4 "
+                "(iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+            ),
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
+            "hl": "en",
+        },
+    ),
+)
+
+PLAYER_CLIENT = _PLAYER_CLIENTS[0][1]
 
 
 def _key_cache_path(cache_dir: Path) -> Path:
@@ -111,32 +153,70 @@ class YouTubeResolver(Resolver):
         _save_cached_key(ctx, key)
         return key
 
-    async def resolve(self, ctx: ResolveContext) -> MediaResult | None:
+    async def _fetch_player(
+        self, ctx: ResolveContext, video_id: str, client_id: str, client_ctx: dict
+    ) -> dict:
         global _INNERTUBE_API_KEY
-        match = _VIDEO_ID_RE.search(ctx.url)
-        if not match:
-            return None
-        video_id = match.group(1)
         key = await self._api_key(ctx)
-        payload = {"context": {"client": PLAYER_CLIENT}, "videoId": video_id}
+        payload = {"context": {"client": client_ctx}, "videoId": video_id}
+        headers = {
+            "User-Agent": client_ctx["userAgent"],
+            "X-YouTube-Client-Name": client_id,
+            "X-YouTube-Client-Version": client_ctx["clientVersion"],
+        }
         try:
-            data = await ctx.client.post_json(
+            return await ctx.client.post_json(
                 f"https://www.youtube.com/youtubei/v1/player?key={key}",
                 payload,
+                headers=headers,
                 fast=True,
             )
         except FetchError:
             _INNERTUBE_API_KEY = None
             key = await self._api_key(ctx, force_refresh=True)
-            data = await ctx.client.post_json(
+            return await ctx.client.post_json(
                 f"https://www.youtube.com/youtubei/v1/player?key={key}",
                 payload,
+                headers=headers,
                 fast=True,
             )
-        status = data.get("playabilityStatus", {}).get("status")
-        if status != "OK":
-            reason = data.get("playabilityStatus", {}).get("reason", "")
-            raise AuthRequired("cookies", f"playabilityStatus={status}: {reason}")
+
+    async def resolve(self, ctx: ResolveContext) -> MediaResult | None:
+        match = _VIDEO_ID_RE.search(ctx.url)
+        if not match:
+            return None
+        video_id = match.group(1)
+
+        data: dict | None = None
+        last_status = "UNKNOWN"
+        last_reason = ""
+        for client_id, client_ctx in _PLAYER_CLIENTS:
+            candidate = await self._fetch_player(ctx, video_id, client_id, client_ctx)
+            ps = candidate.get("playabilityStatus", {})
+            status = ps.get("status")
+            if status != "OK":
+                last_status = str(status or "UNKNOWN")
+                last_reason = ps.get("reason", "")
+                ctx.log.debug(
+                    "youtube client {} returned status={} ({})",
+                    client_ctx["clientName"],
+                    last_status,
+                    last_reason,
+                )
+                continue
+            streaming = candidate.get("streamingData", {})
+            has_urls = any(
+                f.get("url")
+                for f in (*streaming.get("formats", []), *streaming.get("adaptiveFormats", []))
+            )
+            if has_urls or (candidate.get("videoDetails") or {}).get("isLive"):
+                data = candidate
+                break
+            last_status = "NO_DIRECT_URLS"
+            last_reason = f"{client_ctx['clientName']} returned no direct stream URLs"
+
+        if data is None:
+            raise AuthRequired("cookies", f"playabilityStatus={last_status}: {last_reason}")
         details = data.get("videoDetails") or {}
         if details.get("isLive"):
             raise ResolverFailed(self.name, "live streams are not supported")

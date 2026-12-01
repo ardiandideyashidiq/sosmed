@@ -279,6 +279,38 @@ def test_youtube_prefers_highest_adaptive_quality(settings, provider) -> None:
     assert settings.max_bytes == 2 * 1024 * 1024 * 1024
 
 
+def test_youtube_falls_back_across_innertube_clients(settings, provider) -> None:
+    seen_clients: list[str] = []
+
+    class MultiClientFake(FakeClient):
+        async def post_json(self, url: str, payload: dict, **kwargs) -> dict:
+            cname = payload["context"]["client"]["clientName"]
+            seen_clients.append(cname)
+            if cname == "ANDROID":
+                return {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "bot"}}
+            return {
+                "playabilityStatus": {"status": "OK"},
+                "streamingData": {
+                    "formats": [{"itag": 18, "mimeType": "video/mp4", "url": "https://yt/fallback.mp4"}],
+                },
+            }
+
+    client = MultiClientFake(
+        get={"youtube.com/watch": FakeResponse(text='{"INNERTUBE_API_KEY":"KEY"}')},
+    )
+    ctx = make_ctx(
+        settings, provider, "youtube",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        client, dry_run=True,
+    )
+
+    result = asyncio.run(YouTubeResolver().resolve(ctx))
+
+    assert result is not None
+    assert seen_clients == ["ANDROID", "IOS_PRODUCER"]
+    assert result.urls == ["https://yt/fallback.mp4"]
+
+
 def test_youtube_skips_live_path(settings, provider) -> None:
     ctx = make_ctx(settings, provider, "youtube", "https://www.youtube.com/live/da-WFG3W9ZI", FakeClient())
     assert asyncio.run(YouTubeResolver().resolve(ctx)) is None
