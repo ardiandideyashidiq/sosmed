@@ -18,8 +18,13 @@ from .base import ResolveContext, Resolver, collect_many
 _RXDDIT_RE = re.compile(r"^(https?://)(?:www\.)?(?:rxddit|vxreddit)\.com/", re.IGNORECASE)
 _COMMENTS_RE = re.compile(r"/comments/([a-z0-9]+)(?:[/?#]|$)", re.IGNORECASE)
 _MEDIA_EXT_RE = re.compile(r"\.(jpg|jpeg|png|gif|mp4|webm)(\?|$)", re.IGNORECASE)
+_OG_META_RE = re.compile(
+    r'<meta[^>]+property=["\'](og:[^"\']+)["\'][^>]+content=["\']([^"\']*)["\']',
+    re.IGNORECASE,
+)
 
 UA = "python:sosmed:0.1 (by /u/anonymous)"
+_VXREDDIT_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 _REJECTED_BEARERS: set[str] = set()
 
 
@@ -120,6 +125,10 @@ class RedditResolver(Resolver):
                     fast=True,
                 )
             except (FetchError, ValueError) as exc:
+                ctx.log.debug("old.reddit.com failed ({}), trying vxreddit.com", exc)
+                fallback = await self._vxreddit_fallback(ctx, post_id)
+                if fallback is not None:
+                    return fallback
                 raise AuthRequired("cookies", "all Reddit JSON endpoints failed") from exc
 
         post = data[0]["data"]["children"][0]["data"]
@@ -151,6 +160,50 @@ class RedditResolver(Resolver):
             )
             for index, source in enumerate(urls)
         ]
+        await collect_many(ctx, result, entries, referer="https://www.reddit.com/")
+        return result
+
+    async def _vxreddit_fallback(self, ctx: ResolveContext, post_id: str) -> MediaResult | None:
+        try:
+            resp = await ctx.client.get(
+                f"https://vxreddit.com/comments/{post_id}",
+                headers={"User-Agent": _VXREDDIT_UA},
+                fast=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ctx.log.debug("vxreddit fallback failed: {}", exc)
+            return None
+
+        og: dict[str, str] = {}
+        for prop, content in _OG_META_RE.findall(resp.text or ""):
+            og.setdefault(prop.lower(), html.unescape(content).strip())
+
+        title = og.get("og:title", "")
+        desc = og.get("og:description", "")
+        caption = f"{title}\n\n{desc[:400]}" if (title and desc) else (title or desc[:400])
+
+        video_url = og.get("og:video") or og.get("og:video:url") or ""
+        image_url = og.get("og:image") or ""
+        entries: list[tuple[str, str, MediaKind, bool]] = []
+        if video_url.startswith("http"):
+            entries.append((video_url, f"reddit_{post_id}_00", MediaKind.VIDEO, False))
+        elif image_url.startswith("http"):
+            entries.append((image_url, f"reddit_{post_id}_00", MediaKind.PHOTO, True))
+
+        if not entries:
+            if not caption:
+                return None
+            return MediaResult(
+                platform=Platform.REDDIT,
+                via="vxreddit",
+                caption=caption[:1000] or None,
+            )
+
+        result = MediaResult(
+            platform=Platform.REDDIT,
+            via="vxreddit",
+            caption=caption[:1000] or None,
+        )
         await collect_many(ctx, result, entries, referer="https://www.reddit.com/")
         return result
 

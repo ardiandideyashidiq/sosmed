@@ -524,6 +524,37 @@ def test_reddit_shortlink_redirect_without_trailing_slash(settings, provider) ->
     assert result.caption == "Shortlink title\n\nShortlink body"
 
 
+def test_reddit_falls_back_to_vxreddit_when_json_endpoints_fail(settings, provider) -> None:
+    from sosmed.media.errors import FetchError
+
+    vx_html = (
+        '<html><head>'
+        '<meta property="og:title" content="lmao" />'
+        '<meta property="og:image" content="https://i.redd.it/zk7jkfaskt4i1.png" />'
+        '</head></html>'
+    )
+
+    class BlockedJsonClient(FakeClient):
+        async def json(self, url: str, **kwargs) -> object:
+            raise FetchError(f"GET {url} -> HTTP 403")
+
+    client = BlockedJsonClient(
+        get={"vxreddit.com/comments/1y9ksu0": FakeResponse(text=vx_html)},
+    )
+    ctx = make_ctx(
+        settings, provider, "reddit",
+        "https://rxddit.com/r/GeminiAI/comments/1y9ksu0/lmao/",
+        client,
+    )
+
+    result = asyncio.run(RedditResolver().resolve(ctx))
+
+    assert result is not None
+    assert result.via == "vxreddit"
+    assert result.urls == ["https://i.redd.it/zk7jkfaskt4i1.png"]
+    assert result.caption == "lmao"
+
+
 def test_x_syndication_media_details(settings, provider) -> None:
     client = FakeClient(json={"cdn.syndication.twimg.com": {
         "text": "X caption",
