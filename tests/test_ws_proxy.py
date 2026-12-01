@@ -1,10 +1,11 @@
-"""Network-free tests for the pure-Python Trojan-WS-TLS bridge and proxy config."""
+"""Network-free tests for the pure-Python Trojan/VLESS WS-TLS bridge and proxy config."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import struct
+import uuid
 
 import pytest
 
@@ -14,22 +15,38 @@ from sosmed.media.transport import (
     _resolve_proxy_sync,
     close_shared_clients,
 )
-from sosmed.media.trojan import parse_trojan_url
+from sosmed.media.ws_proxy import parse_ws_proxy_url
 
 
 def test_parse_trojan_url_full() -> None:
-    cfg = parse_trojan_url(
+    cfg = parse_ws_proxy_url(
         "trojan://secretpass@example.com:8443"
         "?security=tls&type=ws&path=%2Ftrojan-ws&host=cdn.example.com&sni=sni.example.com#tag"
     )
+    assert cfg.scheme == "trojan"
     assert cfg.server == "example.com"
     assert cfg.port == 8443
-    assert cfg.password == "secretpass"
     assert cfg.path == "/trojan-ws"
     assert cfg.host_header == "cdn.example.com"
     assert cfg.sni == "sni.example.com"
     assert cfg.use_tls is True
-    assert cfg.password_hash == hashlib.sha224(b"secretpass").hexdigest().encode("ascii")
+    assert cfg.secret == hashlib.sha224(b"secretpass").hexdigest().encode("ascii")
+
+
+def test_parse_vless_url_full() -> None:
+    uid = "d878bbed-b36c-4330-9eb2-bfd903fe04ec"
+    cfg = parse_ws_proxy_url(
+        f"vless://{uid}@wti1.xmd.my.id:443"
+        "?security=tls&type=ws&headerType=&path=%2Fvless-ws&host=wti1.xmd.my.id&sni=wti1.xmd.my.id&fp=#tag"
+    )
+    assert cfg.scheme == "vless"
+    assert cfg.server == "wti1.xmd.my.id"
+    assert cfg.port == 443
+    assert cfg.path == "/vless-ws"
+    assert cfg.host_header == "wti1.xmd.my.id"
+    assert cfg.sni == "wti1.xmd.my.id"
+    assert cfg.use_tls is True
+    assert cfg.secret == uuid.UUID(uid).bytes
 
 
 @pytest.mark.parametrize(
@@ -37,13 +54,14 @@ def test_parse_trojan_url_full() -> None:
     [
         "http://user@example.com:8080",
         "trojan://example.com:443?type=ws",
-        "trojan://pw@example.com:443?type=grpc",
+        "vless://not-a-uuid@example.com:443?type=ws",
+        "vless://d878bbed-b36c-4330-9eb2-bfd903fe04ec@example.com:443?type=grpc",
         "trojan://pw@example.com:443?type=ws&security=reality",
     ],
 )
-def test_parse_trojan_url_rejects_invalid(url: str) -> None:
+def test_parse_ws_proxy_url_rejects_invalid(url: str) -> None:
     with pytest.raises(ValueError):
-        parse_trojan_url(url)
+        parse_ws_proxy_url(url)
 
 
 def test_settings_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -51,8 +69,13 @@ def test_settings_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8080")
     assert Settings.from_env().proxy is None
 
-    monkeypatch.setenv("HTTPS_PROXY", "trojan://pw@example.com:443?type=ws")
-    assert Settings().proxy == "trojan://pw@example.com:443?type=ws"
+    trojan_url = "trojan://pw@example.com:443?type=ws"
+    monkeypatch.setenv("HTTPS_PROXY", trojan_url)
+    assert Settings().proxy == trojan_url
+
+    vless_url = "vless://d878bbed-b36c-4330-9eb2-bfd903fe04ec@example.com:443?type=ws"
+    monkeypatch.setenv("HTTPS_PROXY", vless_url)
+    assert Settings().proxy == vless_url
 
     monkeypatch.setenv("SOSMED_PROXY", "http://127.0.0.1:3128")
     assert Settings.from_env().proxy == "http://127.0.0.1:3128"
@@ -78,14 +101,19 @@ async def _ws_read_masked_frame(reader: asyncio.StreamReader) -> bytes:
 
 
 def test_trojan_bridge_connect_and_relay() -> None:
-    asyncio.run(_run_trojan_bridge_connect_and_relay())
+    asyncio.run(_run_bridge_test("trojan"))
 
 
-async def _run_trojan_bridge_connect_and_relay() -> None:
+def test_vless_bridge_connect_and_relay() -> None:
+    asyncio.run(_run_bridge_test("vless"))
+
+
+async def _run_bridge_test(scheme: str) -> None:
     seen_handshake: list[bytes] = []
-    seen_trojan_hdr: list[bytes] = []
+    seen_hdr: list[bytes] = []
+    uid = "d878bbed-b36c-4330-9eb2-bfd903fe04ec"
 
-    async def fake_trojan_server(
+    async def fake_ws_server(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
@@ -98,19 +126,24 @@ async def _run_trojan_bridge_connect_and_relay() -> None:
             )
             await writer.drain()
 
-            first = await _ws_read_masked_frame(reader)
-            seen_trojan_hdr.append(first)
+            seen_hdr.append(await _ws_read_masked_frame(reader))
             payload = await _ws_read_masked_frame(reader)
-            writer.write(_ws_server_frame(b"ECHO:" + payload))
+            reply = b"ECHO:" + payload
+            if scheme == "vless":
+                # Include 2-byte VLESS response header (version=0, addons_len=2)
+                writer.write(_ws_server_frame(b"\x00\x02ab" + reply))
+            else:
+                writer.write(_ws_server_frame(reply))
             await writer.drain()
         finally:
             writer.close()
 
-    srv = await asyncio.start_server(fake_trojan_server, "127.0.0.1", 0)
+    srv = await asyncio.start_server(fake_ws_server, "127.0.0.1", 0)
     port = srv.sockets[0].getsockname()[1]
-    trojan_url = f"trojan://mypw@127.0.0.1:{port}?security=none&type=ws&path=%2Fws&host=ws.local"
+    cred = "mypw" if scheme == "trojan" else uid
+    proxy_url = f"{scheme}://{cred}@127.0.0.1:{port}?security=none&type=ws&path=%2Fws&host=ws.local"
 
-    settings = Settings(proxy=trojan_url)
+    settings = Settings(proxy=proxy_url)
     try:
         local_url = await _ensure_proxy(settings)
         assert local_url is not None
@@ -133,15 +166,26 @@ async def _run_trojan_bridge_connect_and_relay() -> None:
         assert b"GET /ws HTTP/1.1" in seen_handshake[0]
         assert b"Host: ws.local" in seen_handshake[0]
 
-        expected_hdr = (
-            hashlib.sha224(b"mypw").hexdigest().encode("ascii")
-            + b"\r\n\x01\x03"
-            + bytes([len(b"target.example")])
-            + b"target.example"
-            + struct.pack(">H", 443)
-            + b"\r\n"
-        )
-        assert seen_trojan_hdr[0] == expected_hdr
+        if scheme == "trojan":
+            expected_hdr = (
+                hashlib.sha224(b"mypw").hexdigest().encode("ascii")
+                + b"\r\n\x01\x03"
+                + bytes([len(b"target.example")])
+                + b"target.example"
+                + struct.pack(">H", 443)
+                + b"\r\n"
+            )
+        else:
+            expected_hdr = (
+                b"\x00"
+                + uuid.UUID(uid).bytes
+                + b"\x00\x01"
+                + struct.pack(">H", 443)
+                + b"\x02"
+                + bytes([len(b"target.example")])
+                + b"target.example"
+            )
+        assert seen_hdr[0] == expected_hdr
     finally:
         await close_shared_clients()
         srv.close()

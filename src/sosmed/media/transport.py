@@ -21,7 +21,7 @@ from curl_cffi.requests import AsyncSession
 from .config import Settings
 from .errors import FetchError
 from .logging import get_logger
-from .trojan import TrojanBridge
+from .ws_proxy import WsProxyBridge, is_ws_proxy_url
 
 _JSON_DECODER = json.JSONDecoder()
 _DOWNLOAD_CHUNK_SIZE = 262144  # 256 KiB
@@ -34,7 +34,7 @@ _HTTPX_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str | None, htt
 _CURL_POOLS: WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str | None, int, str | None], AsyncSession]
 ] = WeakKeyDictionary()
-_TROJAN_BRIDGES: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str, TrojanBridge, str]] = (
+_WS_BRIDGES: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str, WsProxyBridge, str]] = (
     WeakKeyDictionary()
 )
 
@@ -61,25 +61,25 @@ CONTENT_EXT = {
 async def _ensure_proxy(settings: Settings) -> str | None:
     if not settings.proxy:
         return None
-    if not settings.proxy.lower().startswith("trojan://"):
+    if not is_ws_proxy_url(settings.proxy):
         return settings.proxy
     loop = asyncio.get_running_loop()
-    existing = _TROJAN_BRIDGES.get(loop)
+    existing = _WS_BRIDGES.get(loop)
     if existing is not None and existing[0] == settings.proxy and existing[1].local_url:
         return existing[2]
     if existing is not None:
         await existing[1].aclose()
-    bridge = TrojanBridge(settings.proxy)
+    bridge = WsProxyBridge(settings.proxy)
     local_url = await bridge.start()
-    _TROJAN_BRIDGES[loop] = (settings.proxy, bridge, local_url)
+    _WS_BRIDGES[loop] = (settings.proxy, bridge, local_url)
     return local_url
 
 
 def _resolve_proxy_sync(settings: Settings) -> str | None:
     if not settings.proxy:
         return None
-    if settings.proxy.lower().startswith("trojan://"):
-        existing = _TROJAN_BRIDGES.get(asyncio.get_running_loop())
+    if is_ws_proxy_url(settings.proxy):
+        existing = _WS_BRIDGES.get(asyncio.get_running_loop())
         return existing[2] if existing is not None else None
     return settings.proxy
 
@@ -155,9 +155,9 @@ async def close_shared_clients() -> None:
             await session.close()
         except Exception as exc:  # noqa: BLE001
             get_logger().debug("curl session close failed: {}", exc)
-    trojan_entry = _TROJAN_BRIDGES.pop(loop, None)
-    if trojan_entry is not None:
-        await trojan_entry[1].aclose()
+    ws_entry = _WS_BRIDGES.pop(loop, None)
+    if ws_entry is not None:
+        await ws_entry[1].aclose()
 
 
 class Client:

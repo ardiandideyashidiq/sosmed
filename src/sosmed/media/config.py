@@ -22,7 +22,7 @@ def _default_proxy() -> str | None:
         return explicit.strip() or None
     for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
         val = (os.environ.get(key) or "").strip()
-        if val.lower().startswith("trojan://"):
+        if val.lower().startswith(("trojan://", "vless://")):
             return val
     return None
 
