@@ -17,6 +17,16 @@ def _cache_default() -> Path:
     return root / "sosmed"
 
 
+def _default_proxy() -> str | None:
+    if explicit := os.environ.get("SOSMED_PROXY"):
+        return explicit.strip() or None
+    for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        val = (os.environ.get(key) or "").strip()
+        if val.lower().startswith("trojan://"):
+            return val
+    return None
+
+
 @dataclass(frozen=True)
 class Settings:
     cookie_dir: Path = field(default_factory=lambda: _env_path("SOSMED_COOKIE_DIR", "cookies"))
@@ -36,6 +46,7 @@ class Settings:
     max_bytes: int = 500 * 1024 * 1024
     allow_third_party: bool = False
     verbose: bool = True
+    proxy: str | None = field(default_factory=_default_proxy)
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -49,4 +60,5 @@ class Settings:
             cache_enabled=os.environ.get("SOSMED_CACHE", "1").lower() not in {"0", "false", "no"},
             cache_ttl=int(os.environ.get("SOSMED_CACHE_TTL", "3600")),
             link_cache_ttl=int(os.environ.get("SOSMED_LINK_CACHE_TTL", "900")),
+            proxy=_default_proxy(),
         )

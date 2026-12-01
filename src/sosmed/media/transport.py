@@ -21,16 +21,22 @@ from curl_cffi.requests import AsyncSession
 from .config import Settings
 from .errors import FetchError
 from .logging import get_logger
+from .trojan import TrojanBridge
 
 _JSON_DECODER = json.JSONDecoder()
 _DOWNLOAD_CHUNK_SIZE = 262144  # 256 KiB
 _DOWNLOAD_BUFFER_SIZE = 1024 * 1024  # 1 MiB
 
 _SHARED_CURL = CurlShare()  # shares DNS + TLS session caches safely
-_HTTPX_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
+_HTTPX_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str | None, httpx.AsyncClient]] = (
+    WeakKeyDictionary()
+)
 _CURL_POOLS: WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[tuple[str | None, int], AsyncSession]
+    asyncio.AbstractEventLoop, dict[tuple[str | None, int, str | None], AsyncSession]
 ] = WeakKeyDictionary()
+_TROJAN_BRIDGES: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str, TrojanBridge, str]] = (
+    WeakKeyDictionary()
+)
 
 IMAGE_HEADERS = {
     "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
@@ -52,34 +58,70 @@ CONTENT_EXT = {
 }
 
 
+async def _ensure_proxy(settings: Settings) -> str | None:
+    if not settings.proxy:
+        return None
+    if not settings.proxy.lower().startswith("trojan://"):
+        return settings.proxy
+    loop = asyncio.get_running_loop()
+    existing = _TROJAN_BRIDGES.get(loop)
+    if existing is not None and existing[0] == settings.proxy and existing[1].local_url:
+        return existing[2]
+    if existing is not None:
+        await existing[1].aclose()
+    bridge = TrojanBridge(settings.proxy)
+    local_url = await bridge.start()
+    _TROJAN_BRIDGES[loop] = (settings.proxy, bridge, local_url)
+    return local_url
+
+
+def _resolve_proxy_sync(settings: Settings) -> str | None:
+    if not settings.proxy:
+        return None
+    if settings.proxy.lower().startswith("trojan://"):
+        existing = _TROJAN_BRIDGES.get(asyncio.get_running_loop())
+        return existing[2] if existing is not None else None
+    return settings.proxy
+
+
 def _get_httpx_client(settings: Settings) -> httpx.AsyncClient:
     loop = asyncio.get_running_loop()
-    client = _HTTPX_POOLS.get(loop)
-    if client is None or client.is_closed:
-        client = httpx.AsyncClient(
-            http2=True,
-            limits=httpx.Limits(
-                max_connections=100,
-                max_keepalive_connections=40,
-                keepalive_expiry=60.0,
-            ),
-            timeout=httpx.Timeout(
-                connect=settings.connect_timeout,
-                read=settings.resolve_timeout,
-                write=settings.resolve_timeout,
-                pool=1.0,
-            ),
-            follow_redirects=True,
-            headers={"Accept-Language": "en-US,en;q=0.9"},
-        )
-        _HTTPX_POOLS[loop] = client
+    proxy = _resolve_proxy_sync(settings)
+    entry = _HTTPX_POOLS.get(loop)
+    if entry is not None:
+        cached_proxy, client = entry
+        if not client.is_closed and cached_proxy == proxy:
+            return client
+    kwargs: dict[str, Any] = {
+        "http2": True,
+        "limits": httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=40,
+            keepalive_expiry=60.0,
+        ),
+        "timeout": httpx.Timeout(
+            connect=settings.connect_timeout,
+            read=settings.resolve_timeout,
+            write=settings.resolve_timeout,
+            pool=1.0,
+        ),
+        "follow_redirects": True,
+        "headers": {"Accept-Language": "en-US,en;q=0.9"},
+    }
+    if proxy is not None:
+        kwargs["proxy"] = proxy
+        kwargs["trust_env"] = False
+    client = httpx.AsyncClient(**kwargs)
+    _HTTPX_POOLS[loop] = (proxy, client)
     return client
 
 
-def _get_curl_session(impersonate: str | None, timeout: int) -> AsyncSession:
+def _get_curl_session(
+    impersonate: str | None, timeout: int, proxy: str | None = None
+) -> AsyncSession:
     loop = asyncio.get_running_loop()
     per_loop = _CURL_POOLS.setdefault(loop, {})
-    key = (impersonate, timeout)
+    key = (impersonate, timeout, proxy)
     session = per_loop.get(key)
     if session is None:
         kwargs: dict[str, Any] = {
@@ -91,6 +133,8 @@ def _get_curl_session(impersonate: str | None, timeout: int) -> AsyncSession:
         }
         if impersonate:
             kwargs["impersonate"] = impersonate
+        if proxy is not None:
+            kwargs["proxies"] = {"http": proxy, "https": proxy}
         session = AsyncSession(**kwargs)
         per_loop[key] = session
     return session
@@ -102,15 +146,18 @@ async def close_shared_clients() -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    httpx_client = _HTTPX_POOLS.pop(loop, None)
-    if httpx_client is not None and not httpx_client.is_closed:
-        await httpx_client.aclose()
+    entry = _HTTPX_POOLS.pop(loop, None)
+    if entry is not None and not entry[1].is_closed:
+        await entry[1].aclose()
     curl_sessions = _CURL_POOLS.pop(loop, None) or {}
     for session in curl_sessions.values():
         try:
             await session.close()
         except Exception as exc:  # noqa: BLE001
             get_logger().debug("curl session close failed: {}", exc)
+    trojan_entry = _TROJAN_BRIDGES.pop(loop, None)
+    if trojan_entry is not None:
+        await trojan_entry[1].aclose()
 
 
 class Client:
@@ -133,7 +180,13 @@ class Client:
         self.log = get_logger()
 
     async def __aenter__(self) -> Self:
+        await _ensure_proxy(self.settings)
         return self
+
+    def _curl_session(self, timeout: int) -> AsyncSession:
+        return _get_curl_session(
+            self.settings.impersonate, timeout, _resolve_proxy_sync(self.settings)
+        )
 
     async def __aexit__(self, *exc: object) -> None:
         return None
@@ -284,7 +337,7 @@ class Client:
             client = _get_httpx_client(self.settings)
             resp = await client.head(url, follow_redirects=False, timeout=timeout)
             return resp.status_code
-        session = _get_curl_session(self.settings.impersonate, self.settings.timeout)
+        session = self._curl_session(self.settings.timeout)
         resp = await session.head(url, timeout=timeout, allow_redirects=False)
         return resp.status_code
 
@@ -305,7 +358,7 @@ class Client:
             return await self.api_get(
                 url, params=params, headers=headers, timeout=timeout, follow=follow
             )
-        session = _get_curl_session(self.settings.impersonate, self.settings.timeout)
+        session = self._curl_session(self.settings.timeout)
         started = time.monotonic()
         try:
             response = await session.get(
@@ -342,7 +395,7 @@ class Client:
         anon: bool = False,
     ) -> tuple[bytes, str]:
         """Stream TLS-impersonated HTML and abort as soon as stop_check(buf) returns True."""
-        session = _get_curl_session(self.settings.impersonate, self.settings.timeout)
+        session = self._curl_session(self.settings.timeout)
         started = time.monotonic()
         buf = bytearray()
         final_url = url
@@ -472,7 +525,7 @@ class Client:
         timeout: int,
         progress: Callable[[int, int], None] | None,
     ) -> Path:
-        session = _get_curl_session(self.settings.impersonate, timeout)
+        session = self._curl_session(timeout)
         written = 0
         digest = hashlib.sha256()
         async with session.stream(
