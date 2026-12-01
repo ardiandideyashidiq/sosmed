@@ -87,3 +87,55 @@ def test_download_reports_progress(monkeypatch, tmp_path) -> None:
     assert path.name == "v.mp4"  # extension sniffed from Content-Type
     assert path.read_bytes() == b"abcdef"
     assert seen == [(3, 6), (6, 6)]
+
+
+def test_download_resumes_with_range_on_remote_protocol_error(monkeypatch, tmp_path) -> None:
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    import httpx
+
+    from sosmed.media.config import Settings
+    from sosmed.media.transport import Client
+
+    seen_ranges: list[str | None] = []
+
+    class FlakyStream1:
+        status_code = 200
+        headers = httpx.Headers({"content-length": "6", "content-type": "video/mp4"})
+
+        async def aiter_bytes(self, size: int | None = None):
+            yield b"abc"
+            raise httpx.RemoteProtocolError("peer closed connection")
+
+    class ResumeStream2:
+        status_code = 206
+        headers = httpx.Headers(
+            {"content-length": "3", "content-range": "bytes 3-5/6", "content-type": "video/mp4"}
+        )
+
+        async def aiter_bytes(self, size: int | None = None):
+            yield b"def"
+
+    class FakeHttpx:
+        @asynccontextmanager
+        async def stream(self, method, url, headers=None, **kwargs):
+            seen_ranges.append((headers or {}).get("Range"))
+            yield FlakyStream1() if len(seen_ranges) == 1 else ResumeStream2()
+
+    monkeypatch.setattr("sosmed.media.transport._get_httpx_client", lambda _s: FakeHttpx())
+    client = Client(Settings(verbose=False))
+    seen: list[tuple[int, int]] = []
+
+    path = asyncio.run(
+        client.download(
+            "https://example.com/v.mp4",
+            tmp_path / "v.bin",
+            progress=lambda d, t: seen.append((d, t)),
+        )
+    )
+
+    assert seen_ranges == [None, "bytes=3-"]
+    assert path.name == "v.mp4"
+    assert path.read_bytes() == b"abcdef"
+    assert seen == [(3, 6), (6, 6)]

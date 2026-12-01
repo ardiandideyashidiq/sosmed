@@ -26,6 +26,14 @@ from .ws_proxy import WsProxyBridge, is_ws_proxy_url
 _JSON_DECODER = json.JSONDecoder()
 _DOWNLOAD_CHUNK_SIZE = 262144  # 256 KiB
 _DOWNLOAD_BUFFER_SIZE = 1024 * 1024  # 1 MiB
+_DOWNLOAD_MAX_ATTEMPTS = 4
+_RETRYABLE_HTTPX_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ReadTimeout,
+    httpx.ConnectTimeout,
+    httpx.ConnectError,
+    httpx.ReadError,
+)
 
 _SHARED_CURL = CurlShare()  # shares DNS + TLS session caches safely
 _HTTPX_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str | None, httpx.AsyncClient]] = (
@@ -478,6 +486,17 @@ class Client:
                 url, destination, headers=headers, limit=limit, timeout=dl_timeout, progress=progress
             )
 
+    @staticmethod
+    def _parse_total_bytes(headers: httpx.Headers, status_code: int) -> int:
+        if status_code == 206:
+            content_range = headers.get("content-range", "")
+            if "/" in content_range:
+                raw_size = content_range.rsplit("/", 1)[1].strip()
+                if raw_size.isdigit():
+                    return int(raw_size)
+        raw_total = headers.get("content-length")
+        return int(raw_total) if raw_total and raw_total.isdigit() else 0
+
     async def _download_httpx(
         self,
         url: str,
@@ -490,30 +509,59 @@ class Client:
     ) -> Path:
         client = _get_httpx_client(self.settings)
         written = 0
+        total = 0
+        ctype = ""
         digest = hashlib.sha256()
-        async with client.stream(
-            "GET",
-            url,
-            headers=self._headers(headers, url),
-            timeout=httpx.Timeout(connect=self.settings.connect_timeout, read=timeout, write=timeout, pool=2.0),
-        ) as response:
-            if response.status_code >= 400:
-                raise FetchError(f"GET {url} -> HTTP {response.status_code}")
-            raw_total = response.headers.get("content-length")
-            total = int(raw_total) if raw_total and raw_total.isdigit() else 0
-            ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
-            with destination.open("wb", buffering=_DOWNLOAD_BUFFER_SIZE) as handle:
-                async for chunk in response.aiter_bytes(_DOWNLOAD_CHUNK_SIZE):
-                    if not chunk:
-                        continue
-                    written += len(chunk)
-                    if written > limit:
-                        raise FetchError(f"refusing to write more than {limit} bytes")
-                    handle.write(chunk)
-                    digest.update(chunk)
-                    if progress:
-                        progress(written, total)
-        return self._finalize_download(url, destination, ctype, written, digest)
+
+        for attempt in range(_DOWNLOAD_MAX_ATTEMPTS):
+            req_headers = self._headers(headers, url)
+            if written > 0:
+                req_headers["Range"] = f"bytes={written}-"
+            try:
+                async with client.stream(
+                    "GET",
+                    url,
+                    headers=req_headers,
+                    timeout=httpx.Timeout(
+                        connect=self.settings.connect_timeout, read=timeout, write=timeout, pool=2.0
+                    ),
+                ) as response:
+                    if response.status_code >= 400:
+                        raise FetchError(f"GET {url} -> HTTP {response.status_code}")
+                    resuming = written > 0 and response.status_code == 206
+                    if written > 0 and not resuming:
+                        written = 0
+                        digest = hashlib.sha256()
+                    if total == 0:
+                        total = self._parse_total_bytes(response.headers, response.status_code)
+                    if not ctype:
+                        ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                    mode = "ab" if resuming else "wb"
+                    with destination.open(mode, buffering=_DOWNLOAD_BUFFER_SIZE) as handle:
+                        async for chunk in response.aiter_bytes(_DOWNLOAD_CHUNK_SIZE):
+                            if not chunk:
+                                continue
+                            written += len(chunk)
+                            if written > limit:
+                                raise FetchError(f"refusing to write more than {limit} bytes")
+                            handle.write(chunk)
+                            digest.update(chunk)
+                            if progress:
+                                progress(written, total)
+                return self._finalize_download(url, destination, ctype, written, digest)
+            except _RETRYABLE_HTTPX_ERRORS as exc:
+                if attempt + 1 >= _DOWNLOAD_MAX_ATTEMPTS:
+                    raise FetchError(f"GET {url}: {exc}") from exc
+                self.log.warning(
+                    "download interrupted at {} bytes ({}), retrying ({}/{})",
+                    written,
+                    exc,
+                    attempt + 1,
+                    _DOWNLOAD_MAX_ATTEMPTS - 1,
+                )
+                await asyncio.sleep(0.5 * (attempt + 1))
+
+        raise FetchError(f"GET {url}: exhausted retries")
 
     async def _download_curl(
         self,
